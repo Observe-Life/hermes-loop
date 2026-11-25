@@ -507,6 +507,7 @@ test('the review prompt switches wholesale and keeps its contract', () => {
     '## Naming discipline',
     'Use kebab-case class-level names. No PR numbers, error strings, or one-off codenames (fix-X / debug-Y style).',
     "If the name only makes sense for today's task, it is wrong — go back to priority 1/2 and extend an existing skill instead.",
+    'The skill name follows the interface language: name it in English kebab-case.',
     '',
     '## Memory (optional conclusion — most reviews should produce none)',
     'Besides skills, consider writing memory only when the conversation **explicitly** surfaced:',
@@ -548,12 +549,12 @@ test('the review prompt switches wholesale and keeps its contract', () => {
     I.REVIEW_LANGUAGE_DIRECTIVE.en,
   ], 'the English review prompt changed')
   const enOff = I.REVIEW_PROMPT_TEXT.en(false)
-  // 44 + the issue #6 body-fence warning line, which ships regardless of memoryOn.
-  assert.equal(enOff.length, 45, 'the English memory-off prompt must drop exactly the two memory blocks')
+  // 45 + the issue #6 body-fence warning line, which ships regardless of memoryOn.
+  assert.equal(enOff.length, 46, 'the English memory-off prompt must drop exactly the two memory blocks')
   assert.ok(!enOff.some((l) => l.startsWith('## Memory')), 'no memory guidance section when memory is off')
   assert.ok(!enOff.some((l) => l.includes('"memory":')), 'no memory conclusion schema when memory is off')
   assert.deepEqual(
-    enOff.slice(26, 29),
+    enOff.slice(27, 30),
     ['## Division of labour', 'Processes, steps, pitfalls → skill. User profile/preference information is not distilled this round.', ''],
     'the English memory-off division-of-labour line must say memory is not distilled',
   )
@@ -930,4 +931,27 @@ test('workspace layer renders in the snapshot and the review block, in both lang
   const cjk = /[\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]/
   assert.ok(!cjk.test(enSnap), 'en workspace snapshot contains CJK')
   assert.ok(!cjk.test(enBlock), 'en workspace block contains CJK')
+})
+
+// ── Skill-name language discipline (fork delta, user 2026-11-26) ──────────
+// 用户要求：技能名一律中文（专有名词保留英文），随界面语言钉住。
+// 名字校验正则同步放宽到中英字母/数字+连字符——否则中文名在解析层被整条拒绝。
+
+test('naming: the name regex accepts Chinese and mixed names, still rejects path carriers', async () => {
+  const good = ['代码提交前评审', 'CI失败范式', 'Docker容器重建', 'sdlc-review', '添加MCP服务器']
+  for (const name of good) assert.ok(I.KEbab_NAME_RE.test(name), `should accept: ${name}`)
+  const bad = ['..', 'a/b', 'a b', 'a.b', '技能 名']
+  for (const name of bad) assert.ok(!I.KEbab_NAME_RE.test(name), `should reject: ${JSON.stringify(name)}`)
+})
+
+test('naming: the zh prompt pins Chinese names and the en prompt pins English kebab names', async () => {
+  const eff = { memoryEnabled: true, userProfileEnabled: true }
+  const zh = I.reviewPrompt(eff, 'zh')
+  const en = I.reviewPrompt(eff, 'en')
+  const namingLineOf = (text) => text.split('\n').filter((l) => l.startsWith('名字的语言跟随界面语言'))
+  assert.equal(namingLineOf(zh).length, 1, 'exactly one zh naming-language line may exist')
+  assert.match(namingLineOf(zh)[0], /用中文写/)
+  assert.match(namingLineOf(zh)[0], /专有名词/)
+  assert.match(en, /The skill name follows the interface language: name it in English kebab-case/)
+  assert.ok(!/[一-鿿]/.test(en), 'the English prompt must contain no Chinese')
 })

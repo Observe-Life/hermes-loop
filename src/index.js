@@ -41,7 +41,7 @@ function loadSchemastery() {
 let schemaRequireError = null
 let Schema = loadSchemastery()
 
-const KEbab_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+const KEbab_NAME_RE = /^[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*$/u
 const DESCRIPTION_MAX = 500
 
 // ── Locale-aware copy ─────────────────────────────────────────────────────
@@ -984,6 +984,7 @@ const REVIEW_PROMPT_TEXT = {
     '## 命名纪律',
     'kebab-case class-level 名字。禁止 PR 号、错误串、一次性代号（fix-X / debug-Y 之类）。',
     '如果名字只对今天的任务有意义，那就是错的——回到优先序 1/2 去扩写既有 skill。',
+    '名字的语言跟随界面语言：用中文写（专有名词可保留英文与数字，如「Docker容器重建」；禁止空格、斜杠、点），目录名即中文名本身，不再是 kebab-case 英文。',
     ...(memoryOn ? [
       '',
       '## 记忆（可选结论——多数复盘应该没有记忆）',
@@ -1054,6 +1055,7 @@ const REVIEW_PROMPT_TEXT = {
     '## Naming discipline',
     'Use kebab-case class-level names. No PR numbers, error strings, or one-off codenames (fix-X / debug-Y style).',
     'If the name only makes sense for today\'s task, it is wrong — go back to priority 1/2 and extend an existing skill instead.',
+    'The skill name follows the interface language: name it in English kebab-case.',
     ...(memoryOn ? [
       '',
       '## Memory (optional conclusion — most reviews should produce none)',
@@ -1169,7 +1171,7 @@ module.exports = {
     // Locale surface, exported for the parity tests.
     reviewPrompt, readLocalePreference, languageOf, LOCALE_SETTINGS_NS, DEFAULT_LANGUAGE,
     LANGUAGE_RETRIES, createLanguageResolver, countLabel,
-    REVIEW_PROMPT_TEXT, REVIEW_LANGUAGE_DIRECTIVE,
+    REVIEW_PROMPT_TEXT, REVIEW_LANGUAGE_DIRECTIVE, KEbab_NAME_RE,
     MEMORY_CONTEXT_TEXT, LOOP_AWARE_TEXT, REVIEW_INPUT_TEXT, REVIEW_MEMORY_BLOCK_TEXT,
   },
 
