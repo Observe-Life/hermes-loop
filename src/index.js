@@ -215,8 +215,11 @@ const DEFAULTS = {
   // 内置中英默认词表；用户可在面板/settings.yaml 整体改写（逗号分隔，全量替换）
   signalCorrectionWords: DEFAULT_CORRECTION_WORDS,
   // ── Memory 通道（design §12，v0.5）──
-  memoryEnabled: true,        // MEMORY.md：环境/项目事实、约定、教训
-  userProfileEnabled: true,   // USER.md：画像/偏好；两开关全关 → 协议退回 skill 单结论
+  // FORK-PATCH (Observe-Life): memory defaults flipped to false — in this deployment
+  // memory duties belong to dsh-hermes-memory; hermes-loop keeps the
+  // skill-distillation half only.
+  memoryEnabled: false,       // 关闭：记忆由 dsh-hermes-memory 独家管理（Observe-Life fork）
+  userProfileEnabled: false,  // 关闭：同上；两开关全关 → 复盘协议退回 skill 单结论
   memoryCharLimit: 2200,      // 对齐 Hermes 原版（≈800 tok）
   userCharLimit: 1375,        // ≈500 tok
   // ── 工作区记忆（design §13，v0.6）：项目事实沉到 per-cwd 库，全局库只留跨项目约定。
@@ -247,8 +250,9 @@ function settingsSchema(S) {
     signalTriggerEnabled: S.boolean().default(true).volatile(),
     signalToolFailureMin: S.number().min(0).default(3).volatile(),
     signalCorrectionWords: S.string().default(DEFAULT_CORRECTION_WORDS).volatile(),
-    memoryEnabled: S.boolean().default(true).volatile(),
-    userProfileEnabled: S.boolean().default(true).volatile(),
+    // FORK-PATCH (Observe-Life): defaults false — memory permanently off in this fork
+    memoryEnabled: S.boolean().default(false).volatile(),
+    userProfileEnabled: S.boolean().default(false).volatile(),
     memoryCharLimit: S.number().min(200).default(2200).volatile(),
     userCharLimit: S.number().min(200).default(1375).volatile(),
   })

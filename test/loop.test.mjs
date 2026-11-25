@@ -1373,7 +1373,7 @@ test('memory context: session-frozen snapshots (Hermes semantics) — mid-sessio
     const sections = []
     const services = fakeServices('```json\n{"action":"nothing"}\n```')
     services.systemPrompt = { section: (s) => sections.push(s), context: (c) => contexts.push(c) }
-    setupPlugin({ turnInterval: 999 }, services)
+    setupPlugin({ turnInterval: 999, memoryEnabled: true, userProfileEnabled: true }, services)
     const memCtx = contexts.find((c) => c.name === 'hermes:memory')
     assert.ok(memCtx, 'hermes:memory context registered')
     assert.equal(typeof memCtx.text, 'function')
@@ -1485,7 +1485,7 @@ test('e2e: an English preference puts English copy in the prompt the model recei
 
 test('memory e2e: skill=nothing with memory add writes USER.md, echoes a notice, injects entries into the review prompt', async () => {
   const conclusion = JSON.stringify({ action: 'nothing', rationale: 'no skill this time', memory: { action: 'add', store: 'user', text: 'user prefers terse answers', rationale: 'said 直接给答案' } })
-  const { home, oldHome, notices, followup } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto' }, conclusion)
+  const { home, oldHome, notices, followup } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto', memoryEnabled: true, userProfileEnabled: true }, conclusion)
   try {
     assert.match(await readFile(join(home, 'memory', 'USER.md'), 'utf8'), /§ user prefers terse answers/)
     assert.ok(notices.some((n) => n.source && n.source.form === 'notice' && n.source.summary.includes('记忆')), notices.map((n) => n.source && n.source.summary).join('|'))
@@ -1505,7 +1505,7 @@ test('memory e2e: combined conclusion writes skill AND memory; guards only rejec
     action: 'create', skill: 'mem-e2e-skill', description: 'has both channels', body: 'body here',
     memory: { action: 'add', store: 'memory', text: 'deploy needs otp' },
   })
-  const { home, oldHome } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto' }, conclusion)
+  const { home, oldHome } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto', memoryEnabled: true, userProfileEnabled: true }, conclusion)
   try {
     assert.match(await readFile(join(home, 'skills', 'mem-e2e-skill', 'SKILL.md'), 'utf8'), /body here/)
     assert.match(await readFile(join(home, 'memory', 'MEMORY.md'), 'utf8'), /§ deploy needs otp/)
@@ -1520,7 +1520,7 @@ test('memory e2e: log-only logs the memory conclusion without touching disk; app
   const mkConclusion = () => JSON.stringify({ action: 'nothing', memory: { action: 'add', store: 'memory', text: 'web runs on 19080' } })
   // log-only
   {
-    const { home, oldHome, t } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, mkConclusion())
+    const { home, oldHome, t } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only', memoryEnabled: true, userProfileEnabled: true }, mkConclusion())
     try {
       assert.ok(t.infos.some((m) => m.includes('log-only') && m.includes('memory')), t.infos.join('|'))
       let absent = false
@@ -1534,7 +1534,7 @@ test('memory e2e: log-only logs the memory conclusion without touching disk; app
   }
   // approval：纯记忆结论也有稳定 pending 标识与 memoryDir 提示
   {
-    const { home, oldHome } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'approval' }, mkConclusion())
+    const { home, oldHome } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'approval', memoryEnabled: true, userProfileEnabled: true }, mkConclusion())
     try {
       const { readdir } = await import('node:fs/promises')
       const staged = await readdir(join(home, 'hermes-loop', 'pending'))
@@ -1553,7 +1553,7 @@ test('memory e2e: log-only logs the memory conclusion without touching disk; app
 
 test('GET status exposes memory stores (enabled/chars/limit/entries) and the last memory outcome', async () => {
   const conclusion = JSON.stringify({ action: 'nothing', memory: { action: 'add', store: 'memory', text: 'fact for status' } })
-  const { home, oldHome, t } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto' }, conclusion)
+  const { home, oldHome, t } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto', memoryEnabled: true, userProfileEnabled: true }, conclusion)
   try {
     const route = t.routes[0]
     const res = fakeRes()
@@ -1607,7 +1607,7 @@ test('v0.5 追加：默认词表下「记住：X」命中信号提前复盘，�
 
 test('v0.5 追加：status 的 memory.items 带只读条目原文', async () => {
   const conclusion = JSON.stringify({ action: 'nothing', memory: { action: 'add', store: 'memory', text: 'fact for items' } })
-  const { home, oldHome, t } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto' }, conclusion)
+  const { home, oldHome, t } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto', memoryEnabled: true, userProfileEnabled: true }, conclusion)
   try {
     const route = t.routes[0]
     const res = fakeRes()
@@ -1753,7 +1753,7 @@ test('memory e2e: scope:project 写入工作区库（带 cwd 头注释），全�
     action: 'nothing',
     memory: { action: 'add', store: 'memory', scope: 'project', text: 'web runs on 19080', rationale: '项目端口' },
   })
-  const { home, oldHome, notices, followup } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto' }, conclusion, { cwd })
+  const { home, oldHome, notices, followup } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto', memoryEnabled: true, userProfileEnabled: true }, conclusion, { cwd })
   try {
     const wsFile = join(home, 'memory', 'workspaces', workspaceSlug(cwd), 'MEMORY.md')
     const raw = await readFile(wsFile, 'utf8')
@@ -1784,7 +1784,7 @@ test('memory e2e: scope:project 在 cwd 缺席时回退全局库（fail-open 保
     memory: { action: 'add', store: 'memory', scope: 'project', text: 'fallback fact' },
   })
   // cwd 缺席（header {}）→ 全局库
-  const { home, oldHome } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto' }, conclusion)
+  const { home, oldHome } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto', memoryEnabled: true, userProfileEnabled: true }, conclusion)
   try {
     assert.match(await readFile(join(home, 'memory', 'MEMORY.md'), 'utf8'), /§ fallback fact/)
     let wsAbsent = false
@@ -1803,7 +1803,7 @@ test('memory e2e: approval 模式暂存 scope:project 结论时 memoryDir 记工
     action: 'nothing',
     memory: { action: 'add', store: 'memory', scope: 'project', text: 'pending ws fact' },
   })
-  const { home, oldHome } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'approval' }, conclusion, { cwd })
+  const { home, oldHome } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'approval', memoryEnabled: true, userProfileEnabled: true }, conclusion, { cwd })
   try {
     const staged = await readdir(join(home, 'hermes-loop', 'pending'))
     assert.equal(staged.length, 1)
@@ -1826,7 +1826,7 @@ test('memory context 工作区层注入（§13）：会话首冻结按 cwd 拼�
     const contexts = []
     const services = fakeServices('```json\n{"action":"nothing"}\n```')
     services.systemPrompt = { section: () => {}, context: (c) => contexts.push(c) }
-    setupPlugin({ turnInterval: 999 }, services)
+    setupPlugin({ turnInterval: 999, memoryEnabled: true, userProfileEnabled: true }, services)
     const memCtx = contexts.find((c) => c.name === 'hermes:memory')
     const cwd = '/tmp/proj-alpha'
     await mkdir(join(home, 'memory', 'workspaces', workspaceSlug(cwd)), { recursive: true })
@@ -1894,7 +1894,7 @@ test('GET status 聚合工作区库：slug/cwd/chars/entries/items 齐备', asyn
     action: 'nothing',
     memory: { action: 'add', store: 'memory', scope: 'project', text: 'status ws fact' },
   })
-  const { home, oldHome, t } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto' }, conclusion, { cwd })
+  const { home, oldHome, t } = await runE2E({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto', memoryEnabled: true, userProfileEnabled: true }, conclusion, { cwd })
   try {
     const route = t.routes[0]
     const res = fakeRes()

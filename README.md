@@ -3,6 +3,8 @@
 [![DSH plugin](https://img.shields.io/badge/dsh-plugin-green)](https://github.com/topics/dsh-plugin)
 [![npm version](https://img.shields.io/npm/v/@weibaohui/hermes-loop)](https://www.npmjs.com/package/@weibaohui/hermes-loop)
 
+> **Observe-Life fork（0.3.2-ob.1）**：本副本**永久关闭了记忆通道**（两份记忆文档的复盘写入、注入与面板数据全部停用）——记忆由 `dsh-hermes-memory` 插件独家管理；本插件只保留其核心职能：对话收尾自动复盘、经验沉淀为技能、技能治理（Curator/使用统计）。关闭是代码级默认（`memoryEnabled` / `userProfileEnabled` 默认 false），面板设置项仍在但不再生效。
+
 **自动复盘插件**：对话收尾后自动复盘，把有价值的经验蒸馏成可复用的技能（skill），把值得长期记住的事实与偏好写入跨会话记忆。
 
 ![Hermes Loop：会话内复盘面板与技能治理](https://cdn.jsdelivr.net/gh/weibaohui/hermes-loop@main/docs/demo.gif)

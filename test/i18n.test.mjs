@@ -709,7 +709,7 @@ test('the section and the frozen snapshot agree within one session', () => {
       get: () => undefined,
     }
     ctx.plugin = plugin
-    plugin.apply(ctx)
+    plugin.apply(ctx, { memoryEnabled: true, userProfileEnabled: true })
     const section = sections.find((x) => x.name === 'hermes:loop-aware')
     const memory = contexts.find((x) => x.name === 'hermes:memory')
     const scope = {}
