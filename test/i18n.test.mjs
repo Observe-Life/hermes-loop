@@ -940,7 +940,7 @@ test('workspace layer renders in the snapshot and the review block, in both lang
 test('naming: the name regex accepts Chinese and mixed names, still rejects path carriers', async () => {
   const good = ['代码提交前评审', 'CI失败范式', 'Docker容器重建', 'sdlc-review', '添加MCP服务器']
   for (const name of good) assert.ok(I.KEbab_NAME_RE.test(name), `should accept: ${name}`)
-  const bad = ['..', 'a/b', 'a b', 'a.b', '技能 名']
+  const bad = ['..', 'a/b', 'a b', 'a.b', '技能 名', 'a\u200Bb', 'a\u202Eb', 'a\\b']
   for (const name of bad) assert.ok(!I.KEbab_NAME_RE.test(name), `should reject: ${JSON.stringify(name)}`)
 })
 
