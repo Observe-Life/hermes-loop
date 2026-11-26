@@ -1109,6 +1109,8 @@ const REVIEW_INPUT_TEXT = {
     emptyCatalog: '（当前无可用 skill）',
     fullRead: 'read: full',
     partialRead: 'read: partial（截断注入，不算读到全文：改它之前必须先 skill_open）',
+    absorbedVisibleNote: '（当前仍可见，异常）',
+    absorbedLine: '- {name}: {desc}（已并入「{into}」{state}——不要重建这个名字、也不要直接 patch 它；要补内容请先 skill_open 打开「{into}」再修补它）',
     truncated: '\n…（截断）',
   },
   en: {
@@ -1120,6 +1122,8 @@ const REVIEW_INPUT_TEXT = {
     emptyCatalog: '(no skills available)',
     fullRead: 'read: full',
     partialRead: 'read: partial (truncated injection — NOT a full read; call skill_open before changing it)',
+    absorbedVisibleNote: ' (currently still visible — unexpected)',
+    absorbedLine: '- {name}: {desc} (already absorbed into "{into}"{state} — do NOT recreate or patch this name; to add content, skill_open "{into}" and patch it)',
     truncated: '\n… (truncated)',
   },
 }
@@ -1530,6 +1534,18 @@ const MERGE_INPUT_TEXT = {
   },
 }
 
+/** 墓碑行渲染：一次全局替换全部占位符（`{into}` 在模板里出现两次），函数替换可避免
+ *  `$&`/`$'` 这类替换模式把描述里的字符解释掉。 */
+function renderAbsorbedLine(template, row, visibleNote = '') {
+  const values = {
+    name: row.name,
+    desc: row.description ?? '',
+    into: String(row.into ?? ''),
+    state: row.hidden === false ? String(visibleNote || '') : '',
+  }
+  return String(template).replace(/\{(name|desc|into)\}/g, (_m, key) => (values[key] === undefined ? '' : values[key]))
+}
+
 function mergePrompt(lang, maxPlans = 0) {
   return MERGE_PROMPT_TEXT[languageOf(lang)](maxPlans).join('\n')
 }
@@ -1589,7 +1605,7 @@ module.exports = {
     settingsSchema, Config,
     // v0.7 整理通道（导出供单测：扫盘、分簇、结论解析、落盘、git）
     scanSkillLibrary, charBigrams, jaccardSets, overlapSets, skillSimilarity, candidatePairs,
-    parseMergeConclusion, applyMerge, mergePrompt, makeSkillOpenerTool,
+    parseMergeConclusion, applyMerge, mergePrompt, renderAbsorbedLine, makeSkillOpenerTool,
     ensureSkillsRepo, commitSkills, gitSkills, MERGE_PROMPT_TEXT, MERGE_INPUT_TEXT,
     SKILL_OPEN_TOOL,
     memoryDir, memoryStoreFile, memoryStoreEnabled, memoryStoreLimit, normalizeEntry,
@@ -1841,7 +1857,18 @@ module.exports = {
     // ── Curator（design §10）：纳管登记 → 巡检 pass → 归档恢复 ──
     // 纳管集只含本插件 created 的技能（patch 的目标归属不明，不纳管）。
     const registerManaged = (name) => {
-      if (curatorSkills.has(name)) return
+      const existing = curatorSkills.get(name)
+      if (existing !== undefined) {
+        // 以内容为准（v0.7.1）：同名技能被重建时，把墓碑记录复位成活跃——否则文件建出来了，
+        // 记录仍是 archived+absorbedInto，下一轮清单/整理池/面板全把它当墓碑。
+        existing.state = 'active'
+        existing.createdAt = new Date().toISOString()
+        delete existing.absorbedInto
+        delete existing.absorbedAt
+        scheduleUsageFlush()
+        trace('curator-rebuild', { skill: name })
+        return
+      }
       curatorSkills.set(name, { createdAt: new Date().toISOString(), state: 'active' })
       scheduleUsageFlush()
       trace('curator-managed', { skill: name })
@@ -2299,6 +2326,10 @@ module.exports = {
 
       let handle
       try {
+        // 吸收记录没加载完就建清单，会把已并入的技能当成普通技能（或反过来漏掉墓碑行）。
+        // usageLoaded 自带 catch，等待不会抛。
+        // 吸收记录没加载完就建清单会失真；加 2 秒上限，防止极端慢盘把复盘通道永久占住
+        await Promise.race([usageLoaded, new Promise((r) => { const t = setTimeout(r, 2000); t.unref?.() })])
         // One language decision per review run, so the catalog fallback, the
         // truncation marker, the memory block, the prompt, and the input
         // headings cannot disagree.
@@ -2314,13 +2345,29 @@ module.exports = {
         const cwd = session.header && typeof session.header.cwd === 'string' ? session.header.cwd : undefined
         const library = await scanSkillLibrary(globalSkillsDir())
         const catalog = library
-          .filter((s) => s.modelInvocable)
+          .filter((s) => s.modelInvocable && absorbedIntoOf(s.name) === undefined)
           .map((s) => ({ name: s.name, description: s.description.slice(0, eff.catalogDescriptionMax), dir: s.dir }))
-        const catalogText = catalog.length > 0
-          ? catalog.map((s) => `- ${s.name}: ${s.description}`).join('\n')
-          : REVIEW_INPUT_TEXT[lang].emptyCatalog
+        // 已并入的技能照样列在清单里（不让模型在盲区里重建同名碎片），但标注归属、
+        // 且不参与 suspect 全文注入——它们只是墓碑，能改的永远是伞形。
+        const absorbedRows = library
+          .map((s) => ({ s, into: absorbedIntoOf(s.name) }))
+          .filter((row) => row.into !== undefined)
+          .map((row) => ({
+            name: row.s.name,
+            description: row.s.description.slice(0, eff.catalogDescriptionMax),
+            into: row.into,
+            hidden: row.s.modelInvocable === false,
+          }))
+        const catalogLines = catalog.map((s) => `- ${s.name}: ${s.description}`)
+        if (absorbedRows.length > 0) {
+          catalogLines.push(...absorbedRows.map((row) => renderAbsorbedLine(REVIEW_INPUT_TEXT[lang].absorbedLine, row, REVIEW_INPUT_TEXT[lang].absorbedVisibleNote)))
+        }
+        const catalogText = catalogLines.length > 0 ? catalogLines.join('\n') : REVIEW_INPUT_TEXT[lang].emptyCatalog
         const suspects = rankSuspects(catalog, transcriptText).slice(0, eff.suspectsTopN)
-        trace('review-inputs', { sessionId, messages: messages.length, catalogSize: catalog.length, suspects: suspects.map((s) => s.name) })
+        trace('review-inputs', {
+          sessionId, messages: messages.length, catalogSize: catalog.length,
+          absorbedCatalog: absorbedRows.length, suspects: suspects.map((s) => s.name),
+        })
         const suspectBlocks = []
         const injectedSkills = new Set()
         const partialNames = []
@@ -2483,20 +2530,18 @@ module.exports = {
           ctx.logger.info(`hermes-loop: review of session ${sessionId} → nothing. ${conclusion.rationale}`)
           return
         }
-        // ── 写入守卫（v0.7）──
-        // ① 已吸收的技能名不许再写（否则整理白做、碎片复活）；
-        // ② 改任何技能之前必须在本轮读到过它的全文（打开器读的或被注入的都算）——
-        //    对齐 Hermes 的 read-before-write，只是把守卫从工具搬到了插件代码里。
+        // ── 写入守卫（v0.7；v0.7.1 按用户裁决收窄为唯一一条）──
+        // 改任何技能之前必须在本轮读到过它的全文（打开器读的或被注入的都算）——
+        // 对齐 Hermes 的 read-before-write，只是把守卫从工具搬到了插件代码里。
+        // 名字不再是治理对象：曾被并入的名字不在此拦截，归属信息改由清单里的墓碑行事前告知；
+        // 唯一与名字有关的拦截是作者原生的"同名文件已存在 → 不许覆盖"（防数据丢失）。
         // 拒绝只作用于技能通道：memory 结论照样落盘（两通道独立，§12.4 不连坐）
+        // v0.7.1（用户 2026-11-27 拍板）：不再按"名字曾被并入"硬拒写入——名字不是治理对象，
+        // 归属信息改为在复盘清单里事前标注（见上方 catalog）；这里只保留与内容安全直接相关
+        // 的那一条：同名文件已存在时不许覆盖（applyConclusion 的 create-conflict，作者原生守卫）。
         let skillRefused
         if (conclusion.action === 'create' || conclusion.action === 'patch') {
-          const absorbedInto = absorbedIntoOf(conclusion.skill)
-          if (absorbedInto !== undefined) {
-            skillRefused = { result: 'absorbed', into: absorbedInto }
-            trace('write-refused', { sessionId, skill: conclusion.skill, action: conclusion.action, result: 'absorbed', into: absorbedInto })
-            ctx.logger.info(`hermes-loop: refusing ${conclusion.action} '${conclusion.skill}' — already absorbed into '${absorbedInto}'`)
-            notifySourceSession(session, `技能「${conclusion.skill}」已并入「${absorbedInto}」，本次未写入；回顾时请修补伞形技能`)
-          } else if (conclusion.action === 'patch' && !readSet.has(conclusion.skill) && !injectedSkills.has(conclusion.skill)) {
+          if (conclusion.action === 'patch' && !readSet.has(conclusion.skill) && !injectedSkills.has(conclusion.skill)) {
             skillRefused = { result: 'unread' }
             trace('write-refused', { sessionId, skill: conclusion.skill, action: 'patch', result: 'unread' })
             ctx.logger.info(`hermes-loop: refusing patch of '${conclusion.skill}' — its full text was never read in this review`)
@@ -2579,9 +2624,17 @@ module.exports = {
         const outcome = await applyConclusion(conclusion, { globalDir: globalSkillsDir() })
         trace('write-outcome', { sessionId, skill: conclusion.skill, ...outcome })
         if (outcome.result === 'created' || outcome.result === 'patched') {
+          const tombstoneInto = absorbedIntoOf(conclusion.skill)
+          if (outcome.result === 'patched' && tombstoneInto !== undefined) {
+            trace('write-tombstoned', { sessionId, skill: conclusion.skill, into: tombstoneInto })
+            notifySourceSession(session, `「${conclusion.skill}」是已并入「${tombstoneInto}」的隐藏墓碑，本次补的是它的旧副本，伞形未改动`)
+          }
           ctx.logger.info(`${logHead} — ${outcome.result} → ${outcome.path}`)
           if (outcome.result === 'created') registerManaged(conclusion.skill) // 进入 Curator 纳管集（§10.3）
-          notifySourceSession(session, `后台复盘已${outcome.result === 'created' ? '新建' : '修补'}技能「${conclusion.skill}」，下一个会话即可使用${conclusion.rationale ? `：${conclusion.rationale}` : ''}`)
+          // 墓碑（隐藏态）不宣"下一个会话即可使用"——它不会出现在任何会话的目录里
+          if (tombstoneInto === undefined) {
+            notifySourceSession(session, `后台复盘已${outcome.result === 'created' ? '新建' : '修补'}技能「${conclusion.skill}」，下一个会话即可使用${conclusion.rationale ? `：${conclusion.rationale}` : ''}`)
+          }
         } else {
           ctx.logger.warn(`${logHead} — ${outcome.result}. ${outcome.detail || ''}`)
           if (outcome.result === 'cas-conflict' || outcome.result === 'create-conflict') {

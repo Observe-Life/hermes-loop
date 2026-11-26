@@ -378,33 +378,72 @@ test('写入守卫：本轮没读过的技能不许 patch，文件保持原样',
   })
 })
 
-test('写入守卫：已并入伞形的名字不许再新建或修补', async () => {
+test('甲方案：已并入的技能照样列进清单（标注归属），但同名文件仍不许被覆盖', async () => {
   await withHome(async (home) => {
-    await writeSkill(join(home, 'skills'), '伞形技能', { description: 'd', body: '伞形正文' })
-    // 对照表在启动前就写好（真实场景：整理通道上一轮写进 usage.json，重启后照旧生效）
+    const umbrellaDir = await writeSkill(join(home, 'skills'), '伞形技能', { description: '伞形说明', body: '伞形正文' })
+    // 被吸收者的墓碑文件仍在磁盘上（隐藏态）
+    const tombDir = await writeSkill(join(home, 'skills'), '旧碎片', { description: '旧碎片说明', body: '旧碎片正文', hidden: true })
     await seedUsage(home, {
       '伞形技能': { createdAt: new Date().toISOString(), state: 'active' },
       '旧碎片': { createdAt: new Date().toISOString(), state: 'archived', absorbedInto: '伞形技能' },
     })
     const services = {
       agents: {
-        create: async () => ({
-          agent: fakeAgent('```json\n' + JSON.stringify({
-            action: 'create', skill: '旧碎片', description: 'd2', body: 'b2',
-          }) + '\n```'),
-          dispose: async () => {},
-        }),
+        create: async () => {
+          const agent = fakeAgent('```json\n' + JSON.stringify({ action: 'create', skill: '旧碎片', description: '新说明', body: '新正文' }) + '\n```')
+          const followup = agent.followup
+          agent.followup = (m) => { services.lastPrompt = JSON.stringify(m); followup(m) }
+          return { agent, dispose: async () => {} }
+        },
       },
       agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
     }
     const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto' }, services)
-    const session = { id: 'sess-absorbed', header: { cwd: home }, deriveMessages: () => [{ role: 'user', content: '随便' }] }
+    const session = { id: 'sess-absorbed-catalog', header: { cwd: home }, deriveMessages: () => [{ role: 'user', content: '随便聊两句' }] }
     t.fire(session, completedTurn)
-    await new Promise((r) => setTimeout(r, 120))
-    let exists = true
-    try { await readFile(join(home, 'skills', '旧碎片', 'SKILL.md'), 'utf8') } catch { exists = false }
-    assert.equal(exists, false, '已并入的名字不许复活')
-    assert.ok(t.infos.some((m) => m.includes('already absorbed')), t.infos.join('|'))
+    await new Promise((r) => setTimeout(r, 150))
+    // ① 清单里有墓碑条目，且标注了归属（模型事前就知道，不再盲区重建）
+    assert.ok(services.lastPrompt.includes('旧碎片'), '清单里应出现已并入的技能名')
+    assert.match(services.lastPrompt, /已并入「伞形技能」/, '墓碑行必须写出真实的伞形名')
+    assert.ok(!services.lastPrompt.includes('{into}'), '模板占位符不许漏进提示')
+    assert.ok(services.lastPrompt.includes('伞形技能'))
+    // ② 不再按名字硬拒：拒绝理由退化为作者原生的"同名文件已存在、不许覆盖"
+    assert.ok([...t.infos, ...t.warns].some((m) => m.includes('create-conflict')), [...t.infos, ...t.warns].join('|'))
+    // ③ 文件内容没被新正文覆盖，伞形也没被动
+    assert.match(await readFile(join(tombDir, 'SKILL.md'), 'utf8'), /旧碎片正文/)
+    assert.match(await readFile(join(umbrellaDir, 'SKILL.md'), 'utf8'), /伞形正文/)
+  })
+})
+
+test('甲方案：生命周期记录里的"已并入"不再阻断动作（同名字有文件才拒，无文件可正常新建）', async () => {
+  await withHome(async (home) => {
+    // 只有记录、磁盘上没有同名目录的"已并入"技能
+    await seedUsage(home, {
+      '空记录技能': { createdAt: new Date().toISOString(), state: 'archived', absorbedInto: '某个伞形' },
+    })
+    const services = {
+      agents: { create: async () => ({ agent: fakeAgent('```json\n' + JSON.stringify({ action: 'create', skill: '空记录技能', description: '新说明', body: '新正文' }) + '\n```'), dispose: async () => {} }) },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+    }
+    const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto' }, services)
+    const session = { id: 'sess-empty-record', header: { cwd: home }, deriveMessages: () => [{ role: 'user', content: '随便' }] }
+    t.fire(session, completedTurn)
+    await new Promise((r) => setTimeout(r, 150))
+    // 名字不是治理对象：磁盘上没有这个目录，就允许建
+    const written = await readFile(join(home, 'skills', '空记录技能', 'SKILL.md'), 'utf8')
+    assert.match(written, /新正文/)
+    // 建完记录必须复位成活跃——否则下一轮清单/整理池/面板仍把它当墓碑。
+    // usage.json 有 5 秒落盘防抖，这里轮询等它写出。
+    const usagePath = join(home, 'hermes-loop', 'usage.json')
+    let record
+    for (let i = 0; i < 60; i += 1) {
+      const usage = JSON.parse(await readFile(usagePath, 'utf8'))
+      record = usage.curator.skills['空记录技能']
+      if (record && record.state === 'active') break
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    assert.equal(record.state, 'active')
+    assert.equal(record.absorbedInto, undefined)
   })
 })
 
@@ -736,5 +775,98 @@ test('总开关：插件 enabled=false 时，整理与巡检的手动入口都�
     const curatorRes = fakeRes()
     await t.routes[0].handler(postReq('/hermes-loop/api/curator/run'), curatorRes)
     assert.equal(JSON.parse(curatorRes.body).report.skipped, 'plugin-disabled')
+  })
+})
+
+
+test('墓碑：已并入的技能不进 suspect 全文注入，只出现在清单标注里（承重过滤）', async () => {
+  await withHome(async (home) => {
+    const root = join(home, 'skills')
+    await writeSkill(root, '伞形技能', { description: '伞形说明', body: '伞形正文' })
+    // 墓碑文件仍是可见态（边界：部分失败/手改），但记录写着已并入
+    await writeSkill(root, '旧碎片', { description: '旧碎片说明', body: '旧碎片正文' })
+    await seedUsage(home, {
+      '伞形技能': { createdAt: new Date().toISOString(), state: 'active' },
+      '旧碎片': { createdAt: new Date().toISOString(), state: 'archived', absorbedInto: '伞形技能' },
+    })
+    const services = {
+      agents: {
+        create: async () => {
+          const agent = fakeAgent('```json\n{"action":"nothing"}\n```')
+          const followup = agent.followup
+          agent.followup = (m) => { services.lastPrompt = JSON.stringify(m); followup(m) }
+          return { agent, dispose: async () => {} }
+        },
+      },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+    }
+    const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only', suspectsTopN: 3 }, services)
+    const session = { id: 'sess-tomb-suspect', header: { cwd: home }, deriveMessages: () => [{ role: 'user', content: '旧碎片 这事 伞形技能' }] }
+    t.fire(session, completedTurn)
+    await new Promise((r) => setTimeout(r, 150))
+    const ledger = (await readFile(join(home, 'hermes-loop', 'activity.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l))
+    const inputs = ledger.find((e) => e.event === 'review-inputs')
+    assert.equal(inputs.absorbedCatalog, 1, '清单里应记录到一条墓碑')
+    assert.ok(!(inputs.suspects || []).includes('旧碎片'), '墓碑不参与 suspect 全文注入')
+    assert.ok(services.lastPrompt.includes('旧碎片'), '但它要在清单里作为标注出现')
+    assert.match(services.lastPrompt, /已并入「伞形技能」/)
+  })
+})
+
+test('renderAbsorbedLine：两个 {into} 全替换，描述里的 $ 不被当成替换模式', () => {
+  const { renderAbsorbedLine } = plugin.__internals
+  const out = renderAbsorbedLine('- {name}: {desc}（已并入「{into}」…请先 skill_open 打开「{into}」）', {
+    name: '甲', description: "含 $& 与 $' 的描述", into: '伞形',
+  })
+  assert.ok(!out.includes('{into}'), '模板占位符必须全部替换')
+  assert.equal(out.split('「伞形」').length - 1, 2, '两处都应替换成真实伞形名')
+  assert.ok(out.includes("含 $& 与 $' 的描述"), '描述原样保留，不被替换模式解释')
+})
+
+
+test('墓碑：读后允许 patch 隐藏副本，但留 write-tombstoned 审计并声明伞形未动（R7 N2 回归）', async () => {
+  await withHome(async (home) => {
+    await writeSkill(join(home, 'skills'), '伞形技能', { description: '伞形说明', body: '伞形正文' })
+    const tomb = await writeSkill(join(home, 'skills'), '旧碎片', { description: '旧碎片说明', body: '旧碎片正文', hidden: true })
+    await seedUsage(home, {
+      '伞形技能': { createdAt: new Date().toISOString(), state: 'active' },
+      '旧碎片': { createdAt: new Date().toISOString(), state: 'archived', absorbedInto: '伞形技能' },
+    })
+    const baseHash = sha256(await readFile(join(tomb, 'SKILL.md'), 'utf8'))
+    const notices = []
+    const registered = []
+    const services = {
+      agents: {
+        create: async (opts) => {
+          // 跑一次真实注册流程：打开器必须能被代理拿到，并能在隐藏文件上读到全文
+          opts.setup({ tools: { restrict() {}, register(tool) { registered.push(tool) } } })
+          if (registered.length > 0) await registered[0].execute({ name: '旧碎片' })
+          const agent = fakeAgent('```json\n' + JSON.stringify({
+            action: 'patch', skill: '旧碎片', body: '补进墓碑的新正文', baseHash, baseDescription: '旧碎片说明',
+          }) + '\n```')
+          return { agent, dispose: async () => {} }
+        },
+      },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+    }
+    const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto' }, services)
+    const session = {
+      id: 'sess-tomb-patch',
+      header: { cwd: home },
+      deriveMessages: () => [{ role: 'user', content: '无关内容 zzz' }],
+      append: (_type, message) => { notices.push(message.content?.[0]?.text || '') },
+    }
+    t.fire(session, completedTurn)
+    await new Promise((r) => setTimeout(r, 200))
+    assert.equal(registered.length, 1, '复盘 agent 必须拿到只读打开器')
+    assert.match(await readFile(join(tomb, 'SKILL.md'), 'utf8'), /补进墓碑的新正文/)
+    const ledger = (await readFile(join(home, 'hermes-loop', 'activity.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l))
+    const tombstone = ledger.find((e) => e.event === 'write-tombstoned')
+    assert.ok(tombstone !== undefined, '应留 write-tombstoned 审计')
+    assert.equal(tombstone.into, '伞形技能')
+    assert.equal(tombstone.sessionId, 'sess-tomb-patch', '审计要能回连会话')
+    assert.ok(notices.some((m) => m.includes('伞形未改动')), notices.join('|'))
+    // 矛盾通知必须被抑制：墓碑仍是隐藏态，不能宣称"下一个会话即可使用"
+    assert.ok(!notices.some((m) => m.includes('下一个会话即可使用') && m.includes('旧碎片')), notices.join('|'))
   })
 })

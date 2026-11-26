@@ -466,6 +466,9 @@ test('the review prompt switches wholesale and keeps its contract', () => {
     // v0.7：suspect 注入块头部的"读到什么程度"标记（截断注入不算全文，见 §14.2）
     fullRead: 'read: full',
     partialRead: 'read: partial (truncated injection — NOT a full read; call skill_open before changing it)',
+    // v0.7.1：已并入的技能在清单里以墓碑条目出现（不重建同名，改就改伞形）
+    absorbedVisibleNote: ' (currently still visible — unexpected)',
+    absorbedLine: '- {name}: {desc} (already absorbed into "{into}"{state} — do NOT recreate or patch this name; to add content, skill_open "{into}" and patch it)',
     truncated: '\n… (truncated)',
   }, 'the English review input copy changed')
   // The directives are pinned verbatim, for the same reason as every other

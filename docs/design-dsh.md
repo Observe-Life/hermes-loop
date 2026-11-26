@@ -439,7 +439,9 @@ review prompt 增补（恢复 Hermes memory review 原题，research §5）：�
 
 ### 14.1 目录可见性（先决条件）
 
-复盘与整理都改为**扫盘取目录**（`scanSkillLibrary(globalSkillsDir())`）：writer 本来就只认全局库，扫盘与 writer 的视野严格一致，也绕开了作用域读法的坑。目录里带 `disable-model-invocation: true` 的技能不进清单（已被隐藏的不该再被选）。
+> v0.7.1 起，已并入的技能（墓碑）也会作为标注条目出现在复盘清单里，但不参与 suspect 全文注入（它们只是证明"这个话题有归属"，能被改写的永远是伞形）。
+
+复盘与整理都改为**扫盘取目录**（`scanSkillLibrary(globalSkillsDir())`）：writer 本来就只认全局库，扫盘与 writer 的视野严格一致，也绕开了作用域读法的坑。目录里带 `disable-model-invocation: true` 的技能不进**普通可选条目**（已被隐藏的不该再被选）；唯一例外是"已并入"的墓碑——它以标注条目出现在清单里，但不参与 suspect 全文注入，也不进整理池。
 
 ### 14.2 只读技能打开器 + 读后写守卫
 
@@ -468,7 +470,7 @@ review prompt 增补（恢复 Hermes memory review 原题，research §5）：�
 - **伞形用过即退出当轮可用集**：一条 plan 把乙并进甲之后，后续 plan 不能再拿甲当吸收对象（丁的正文不会包含模型没读过的乙，合并等于让乙凭空消失）；
 - `applyMerge`：CAS 校验 → 原子写伞形（保留 `user-invocable` 等治理键）→ 被吸收者翻 `disable-model-invocation`（**不删除、不移动**）；
 - 登记 `curator.skills[name] = { state:'archived', absorbedInto, absorbedAt }`；`restore` 会同时清掉 `absorbedInto`，否则被吸收过的技能永远修不动；
-- **吸收对照表**：`create`/`patch` 落到已吸收的名字上一律拒绝并回显"已并入 X"，避免整理完又被复盘重建同名碎片；
+- **吸收对照表（v0.7.1 改法，用户 2026-11-27 拍板）**：不再按"这个名字曾被并入"硬拒写入——**名字不是治理对象，治理对象是内容**。改为**事前告知**：复盘清单里把已并入的技能作为墓碑条目列出，形如「旧碎片：原描述（已并入「伞形技能」——不要重建这个名字、也不要直接 patch 它；要补内容请先 skill_open 打开伞形再修补它）」；若记录说已并入、文件却仍是可见态，条目会标注"当前仍可见，异常"，不写假话，模型在动手前就知道归属。约定上要改就改伞形；墓碑仍可读后 patch（不硬拦），但会留一条带会话号的 `write-tombstoned` 审计，并在来源会话里注明"改的是旧副本、伞形未动"，同时不再发"下一个会话即可使用"（墓碑不会出现在任何会话目录里）。重建同名技能时（磁盘无同名目录）会把生命周期记录复位成 active 并清掉吸收标记，历史归属仍可从 `merge.recent`、技能目录里的整理日志与 git 提交查到。清单之外的写入不再有名字层拦截：`create` 撞上同名文件时仍被作者原生的 `create-conflict` 守卫拒绝（不许覆盖已有文件，与并入与否无关）；记录里存在、磁盘上没有同名目录的名字可以正常新建。
 - **git 版本**：整理前、整理后各一次提交（`hermes-loop: 整理前快照` / `hermes-loop: 整理 X 并进 Y`），可用 `git revert` 整轮回退；提交范围锁死在本目录（`git add -A -- .` + 暂存区越界检查），技能目录落在别人的仓库里（例如 `$DSH_HOME` 被 dotfiles 版本管理）时**建嵌套仓库**而不是往那个仓库里提交；git 缺席或失败只记审计，不中断整理；
 - **部分失败要记账**：`applyMerge` 逐条容错并返回 `failed`（伞形写成功、成员隐藏失败），进 `applied`/`merge.recent`/总结行，面板能看到"部分失败"，不假装成功；
 - **记账随提交**：整理清单追加进技能目录内的 `.hermes-loop-merges.jsonl`（点文件、非 `.md`，不会被当技能扫到），跟上同一次提交，`git revert` 时记账一起回来；汇总副本另存 `usage.json` 的 `merge.recent` 供面板展示；
@@ -491,6 +493,6 @@ review prompt 增补（恢复 Hermes memory review 原题，research §5）：�
 
 - **凭空新建伞形**：会造出又一个没人用的名字；要新增能力仍走复盘 create；
 - **多文件包搬迁**（references/templates/scripts）：本库几乎都是单文件，遇到带子目录的技能直接跳过；
-- **定时任务引用改写**（Hermes 的 cron 引用迁移）：DSH 没有"技能被定时任务引用"这回事，用吸收对照表替代；
+- **定时任务引用改写**（Hermes 的 cron 引用迁移）：DSH 没有"技能被定时任务引用"这回事，用清单里的墓碑标注替代；
 - **整理前的审批**：用户明确要求自动化，安全网改成 git 提交 + 上限 + 全套守卫，不做 plan-then-approve；
 - **整理通道不受 `mode`（auto/approval/log-only）约束**：模式管的是复盘写入；整理是用户显式开启或点按的独立动作（R1 评审指出口径不一致，此处明确）。
