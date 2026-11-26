@@ -868,26 +868,42 @@ async function applyMerge(conclusion, { globalDir, now = new Date().toISOString(
 // ── 技能库 git 版本（v0.7）：每次整理都留一个可回退的提交 ────────────────
 // 不用自造快照：`git log`/`git revert` 就是历史与撤销。git 缺席或目录不可写都按
 // 无版本处理（记一行审计），绝不因此中断整理。
+/** 真实路径归一：rev-parse 与 safe.directory 都认真实路径，符号链接会让比较失配。 */
+function realPathOf(dir) {
+  try { return fs.realpathSync(dir) } catch { return resolve(dir) }
+}
+
+/** 只允许传"仓库根"：safe.directory 的豁免对象是仓库根，传子目录会退回报 dubious ownership。 */
 async function gitSkills(dir, args, { timeout = 20000 } = {}) {
   const { execFile } = require('node:child_process')
   const { promisify } = require('node:util')
   const run = promisify(execFile)
-  const { stdout } = await run('git', ['-C', dir, ...args], { timeout, maxBuffer: 4 * 1024 * 1024 })
+  // 技能目录的属主常与运行用户不一致（本机：目录 1001、DSH 以 root 运行），
+  // 不加 safe.directory 时 git 一律拒绝，整理照做但版本库静默建不起来。
+  const { stdout } = await run('git', [
+    '-c', `safe.directory=${realPathOf(dir)}`,
+    '-c', 'core.quotepath=false',
+    '-C', dir, ...args,
+  ], { timeout, maxBuffer: 4 * 1024 * 1024 })
   return String(stdout || '')
 }
 
 async function ensureSkillsRepo(dir) {
-  const target = resolve(dir)
+  const target = realPathOf(dir)
   try {
     // 只在"这个目录自己就是仓库根"时复用；技能目录落在别人的仓库里（把 ~/.dsh
     // 纳入 dotfiles 很常见）时不能往那个仓库提交——建嵌套仓库，范围锁在本目录。
     const top = (await gitSkills(dir, ['rev-parse', '--show-toplevel'])).trim()
-    if (top !== '' && resolve(top) === target) return { ok: true }
+    if (top !== '' && realPathOf(top) === realPathOf(target)) return { ok: true }
   } catch { /* 不是仓库：往下初始化 */ }
   try {
     await gitSkills(dir, ['init', '-q'])
     await gitSkills(dir, ['config', 'user.name', 'hermes-loop'])
     await gitSkills(dir, ['config', 'user.email', 'hermes-loop@local'])
+    const top = (await gitSkills(dir, ['rev-parse', '--show-toplevel'])).trim()
+    if (top === '' || realPathOf(top) !== realPathOf(target)) {
+      return { ok: false, error: `repo root mismatch: ${top || '(empty)'}` }
+    }
     return { ok: true, initialized: true }
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e).slice(0, 200) }
@@ -904,7 +920,8 @@ async function commitSkills(dir, message) {
     }
     const status = await gitSkills(dir, ['status', '--porcelain'])
     if (status.trim() === '') return { committed: false }
-    await gitSkills(dir, ['commit', '-q', '-m', message])
+    await gitSkills(dir, ['-c', 'user.name=hermes-loop', '-c', 'user.email=hermes-loop@local',
+      'commit', '-q', '-m', message])
     const sha = (await gitSkills(dir, ['rev-parse', '--short', 'HEAD'])).trim()
     return { committed: true, sha }
   } catch (e) {
@@ -1543,7 +1560,7 @@ function renderAbsorbedLine(template, row, visibleNote = '') {
     into: String(row.into ?? ''),
     state: row.hidden === false ? String(visibleNote || '') : '',
   }
-  return String(template).replace(/\{(name|desc|into)\}/g, (_m, key) => (values[key] === undefined ? '' : values[key]))
+  return String(template).replace(/\{(name|desc|into|state)\}/g, (_m, key) => (values[key] === undefined ? '' : values[key]))
 }
 
 function mergePrompt(lang, maxPlans = 0) {
@@ -2164,10 +2181,20 @@ module.exports = {
         const delivered = byScoreOrder.map((name) => byPoolName.get(name)).filter(Boolean).slice(0, 4)
         const prompt = mergePassPrompt(lang, eff, library, pairs, delivered)
         let gitBefore
+        let gitError
         if (eff.curatorGit !== false) {
           const repo = await ensureSkillsRepo(root)
-          if (repo.ok) gitBefore = await commitSkills(root, 'hermes-loop: 整理前快照')
-          else trace('merge-git-skip', { error: repo.error })
+          if (repo.ok) {
+            gitBefore = await commitSkills(root, 'hermes-loop: 整理前快照')
+            if (gitBefore.error !== undefined) {
+              gitError = gitBefore.error
+              ctx.logger.warn && ctx.logger.warn(`hermes-loop: 整理前 git 快照提交失败（整理照常，但无法整轮回退）：${gitBefore.error}`)
+            }
+          } else {
+            gitError = repo.error
+            trace('merge-git-skip', { error: repo.error })
+            ctx.logger.warn && ctx.logger.warn(`hermes-loop: 技能库 git 版本不可用（整理照常，但无法回退）：${repo.error}`)
+          }
         }
         const run = await runMergeAgent({ prompt, root, eff, seedRead: delivered.map((s) => s.name) })
         const applied = []
@@ -2250,12 +2277,18 @@ module.exports = {
         if (eff.curatorGit !== false && mergedRows.length > 0) {
           gitAfter = await commitSkills(root, 'hermes-loop: 整理 ' + mergedRows
             .map((a) => `${a.absorbed.join('、')} 并进 ${a.umbrella}`).join('；'))
+          if (gitAfter.error !== undefined && gitError === undefined) gitError = gitAfter.error
+        }
+        if (gitError !== undefined) {
+          trace('merge-git-error', { error: gitError })
         }
         const failedRows = mergedRows.filter((a) => Array.isArray(a.failed) && a.failed.length > 0)
+        const gitNote = gitError !== undefined ? `（git 版本不可用：${String(gitError).slice(0, 120)}）` : ''
         mergeMeta.lastSummary = mergedRows.length === 0
-          ? '本轮没有合并（模型判定无需整理或被守卫拒绝）'
+          ? '本轮没有合并（模型判定无需整理或被守卫拒绝）' + gitNote
           : `合并 ${mergedRows.length} 组：` + mergedRows.map((a) => `${a.absorbed.join('、')} → ${a.umbrella}`).join('；')
             + (failedRows.length > 0 ? `（其中 ${failedRows.length} 组有成员未能隐藏：${failedRows.map((a) => a.failed.join('、')).join('；')}）` : '')
+            + gitNote
         mergeRecent.push({
           at: startedAt,
           manual,
@@ -2263,6 +2296,7 @@ module.exports = {
             result: a.result, umbrella: a.umbrella, absorbed: a.absorbed,
             failed: a.failed, reason: a.reason, skills: a.skills,
           })),
+          gitError: gitError === undefined ? undefined : String(gitError).slice(0, 200),
           gitBefore: gitBefore && gitBefore.sha ? gitBefore.sha : undefined,
           gitAfter: gitAfter && gitAfter.sha ? gitAfter.sha : undefined,
         })

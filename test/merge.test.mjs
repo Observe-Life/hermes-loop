@@ -813,14 +813,48 @@ test('墓碑：已并入的技能不进 suspect 全文注入，只出现在清�
   })
 })
 
-test('renderAbsorbedLine：两个 {into} 全替换，描述里的 $ 不被当成替换模式', () => {
+test('renderAbsorbedLine：占位符全替换（含 {state}），描述里的 $ 不被当成替换模式', () => {
   const { renderAbsorbedLine } = plugin.__internals
-  const out = renderAbsorbedLine('- {name}: {desc}（已并入「{into}」…请先 skill_open 打开「{into}」）', {
-    name: '甲', description: "含 $& 与 $' 的描述", into: '伞形',
-  })
-  assert.ok(!out.includes('{into}'), '模板占位符必须全部替换')
+  const template = '- {name}: {desc}（已并入「{into}」{state}…请先 skill_open 打开「{into}」）'
+  const out = renderAbsorbedLine(template, {
+    name: '甲', description: "含 $& 与 $' 的描述", into: '伞形', hidden: false,
+  }, '（当前仍可见）')
+  assert.ok(!/\{(name|desc|into|state)\}/.test(out), '模板占位符必须全部替换')
   assert.equal(out.split('「伞形」').length - 1, 2, '两处都应替换成真实伞形名')
+  assert.ok(out.includes('（当前仍可见）'), '可见态要如实标注')
   assert.ok(out.includes("含 $& 与 $' 的描述"), '描述原样保留，不被替换模式解释')
+  const hiddenOut = renderAbsorbedLine(template, { name: '乙', description: 'd', into: '伞形', hidden: true }, '（不应出现）')
+  assert.ok(!hiddenOut.includes('不应出现'), '隐藏态不应插入可见提示')
+})
+
+test('git：目录属主与运行用户不一致时仍能建库提交（R4 生产缺陷回归）', { skip: typeof process.getuid !== 'function' || process.getuid() !== 0 ? '需要 root 才能模拟属主差异' : false }, async () => {
+  const root = await tempRoot()
+  try {
+    await writeSkill(root, 'alpha', { body: '一' })
+    // 模拟本机实况：技能目录属主 1001，进程以 root 运行
+    const { execFileSync } = require('node:child_process')
+    execFileSync('chown', ['-R', '1001:1001', root])
+    const repo = await ensureSkillsRepo(root)
+    assert.equal(repo.ok, true, `建库失败：${repo.error}`)
+    const commit = await commitSkills(root, 'hermes-loop: 属主不一致回归')
+    assert.equal(commit.committed, true, `提交失败：${commit.error}`)
+    assert.match(commit.sha || '', /^[0-9a-f]{7,}$/)
+    const log = execFileSync('git', ['-c', `safe.directory=${root}`, '-C', root, 'log', '--oneline'], { encoding: 'utf8' })
+    assert.match(log, /属主不一致回归/)
+    // 生产组合再加一层：符号链接指向属主不一致的目录（N2 回归）
+    const linkParent = await tempRoot()
+    const link = join(linkParent, 'owner-link')
+    const { symlinkSync } = require('node:fs')
+    try {
+      symlinkSync(root, link, 'dir')
+      const linkRepo = await ensureSkillsRepo(link)
+      assert.equal(linkRepo.ok, true, `属主+符号链接下建库失败：${linkRepo.error}`)
+      // 经链接再改一处，确保这次提交有内容可提交（上一段已提交过基线）
+      await writeSkill(root, 'gamma', { body: '三' })
+      const linkCommit = await commitSkills(link, 'hermes-loop: 属主+符号链接回归')
+      assert.equal(linkCommit.committed, true, `属主+符号链接下提交失败：${linkCommit.error}`)
+    } finally { await rm(link, { force: true }); await rm(linkParent, { recursive: true, force: true }) }
+  } finally { await rm(root, { recursive: true, force: true }) }
 })
 
 
@@ -869,4 +903,25 @@ test('墓碑：读后允许 patch 隐藏副本，但留 write-tombstoned 审计�
     // 矛盾通知必须被抑制：墓碑仍是隐藏态，不能宣称"下一个会话即可使用"
     assert.ok(!notices.some((m) => m.includes('下一个会话即可使用') && m.includes('旧碎片')), notices.join('|'))
   })
+})
+
+
+test('git：技能根经符号链接到达时仍能建库提交（R4 符号链接缺陷回归，非 root 可跑）', async () => {
+  const real = await tempRoot()
+  const linkParent = await tempRoot()
+  const link = join(linkParent, 'skills-link')
+  const { symlinkSync, realpathSync } = require('node:fs')
+  try {
+    await writeSkill(real, 'beta', { body: '二' })
+    symlinkSync(real, link, 'dir')
+    assert.equal(realpathSync(link), realpathSync(real))
+    const repo = await ensureSkillsRepo(link)
+    assert.equal(repo.ok, true, `符号链接下建库失败：${repo.error}`)
+    const commit = await commitSkills(link, 'hermes-loop: 符号链接回归')
+    assert.equal(commit.committed, true, `符号链接下提交失败：${commit.error}`)
+  } finally {
+    await rm(link, { force: true })
+    await rm(real, { recursive: true, force: true })
+    await rm(linkParent, { recursive: true, force: true })
+  }
 })
