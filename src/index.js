@@ -41,6 +41,29 @@ function loadSchemastery() {
 let schemaRequireError = null
 let Schema = loadSchemastery()
 
+// ── 用户消息信封（评审会话修复 2026-11-26）────────────────────────────────────
+// followup 传裸载荷 {content, source} 时，落盘的 user/message 缺 role 字段，
+// rc.5 的会话事件校验（assertMessageEventShape 要求 id+role+source+content）
+// 直接拒收——评审会话整条事件链被判损坏，全库会话搜索被单个坏会话打死
+// （实测：27 个 hermes-loop-review 会话全部因此非法）。官方 dsh-subagent 在
+// followup 前用 createUserMessage（@deepseek-ai/dsh-llm 导出）包出完整信封，
+// 这里照做；宿主副本加载失败时退回内联等价信封（id+role+content+source）。
+function loadDshLlm() {
+  const errors = []
+  const { createRequire } = require('node:module')
+  for (const prefix of [process.env.DSH_GLOBAL_PREFIX, homedir() + '/.local'].filter(Boolean)) {
+    const hostCopy = join(prefix, 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-llm', 'lib', 'index.js')
+    try { return createRequire(hostCopy)(hostCopy) } catch (e) { errors.push(`host: ${String(e && e.message || e).slice(0, 100)}`) }
+  }
+  try { return require('@deepseek-ai/dsh-llm') } catch (e) { errors.push(`pkg: ${String(e && e.code || e)}`) }
+  if (errors.length) console.warn('hermes-loop: @deepseek-ai/dsh-llm 加载失败，用户消息信封退回内联构造（' + errors.join(' | ') + '）')
+  return null
+}
+const dshLlm = loadDshLlm()
+const makeUserMessage = (input) => (dshLlm && typeof dshLlm.createUserMessage === 'function')
+  ? dshLlm.createUserMessage(input)
+  : { id: randomUUID(), role: 'user', content: input.content, source: input.source }
+
 const KEbab_NAME_RE = /^[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*$/u
 const DESCRIPTION_MAX = 500
 
@@ -1704,7 +1727,7 @@ module.exports = {
             memoryBlock,
             '\n## ' + IT.transcript + '\n' + transcriptText,
           ].filter(Boolean).join('\n\n')
-          agent.followup({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } })
+          agent.followup(makeUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }))
           await agent.whenIdle()
         } finally {
           clearInterval(timer)
@@ -1761,11 +1784,12 @@ module.exports = {
       if (!session || typeof session.append !== 'function') return
       try {
         // append 是异步的（dsh Session.append 返回 promise）：会话句柄已关闭时
-        // reject 会走进程级 unhandledRejection——issue #7 的同款致命路径，必须挂住
-        const appended = session.append('user/message', {
+        // reject 会走进程级 unhandledRejection——issue #7 的同款致命路径，必须挂住。
+        // 信封用 makeUserMessage 补全 id/role（与 followup 同款修复），防落盘事件不合法
+        const appended = session.append('user/message', makeUserMessage({
           content: [{ type: 'text', text: summary }],
           source: { kind: 'plugin', plugin: 'hermes-loop', form: 'notice', summary },
-        })
+        }))
         if (appended && typeof appended.catch === 'function') {
           appended.catch((e) => ctx.logger.warn(`hermes-loop: source-session notice: ${e && e.message}`))
         }
