@@ -19,7 +19,7 @@
 const { createHash, randomUUID } = require('node:crypto')
 const fsP = require('node:fs/promises')
 const fs = require('node:fs')
-const { join, resolve, sep } = require('node:path')
+const { join, resolve } = require('node:path')
 const { homedir } = require('node:os')
 // settings 服务要求 schemastery schema（需要可调用校验 + toJSON，zod 不兼容）。
 // 不能依赖打包依赖：宿主沙箱 require 解析 .pnpm 软链邻居时抛 ERR_INTERNAL_ASSERTION。
@@ -63,6 +63,62 @@ const dshLlm = loadDshLlm()
 const makeUserMessage = (input) => (dshLlm && typeof dshLlm.createUserMessage === 'function')
   ? dshLlm.createUserMessage(input)
   : { id: randomUUID(), role: 'user', content: input.content, source: input.source }
+
+// ── 只读技能打开器（v0.7）────────────────────────────────────────────────
+// 复盘/整理 agent 的工具白名单是空的（restrict({allow: []})），只能看见被塞进 prompt
+// 的片段。给它一个"按名字打开任意技能全文"的只读工具后，"改之前必须读过"才可执行，
+// 也才对得上 Hermes 的 read-before-write 纪律；写盘依旧全部由插件代码做。
+// dsh-tools 只在宿主全局安装里，按 dsh-llm 同款路径加载；加载失败就退回"只塞片段"
+// 的旧行为（功能降级，不炸）。
+function loadDshTools() {
+  const errors = []
+  const { createRequire } = require('node:module')
+  for (const prefix of [process.env.DSH_GLOBAL_PREFIX, homedir() + '/.local'].filter(Boolean)) {
+    const hostCopy = join(prefix, 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-tools', 'lib', 'index.js')
+    try { return createRequire(hostCopy)(hostCopy) } catch (e) { errors.push(`host: ${String(e && e.message || e).slice(0, 100)}`) }
+  }
+  try { return require('@deepseek-ai/dsh-tools') } catch (e) { errors.push(`pkg: ${String(e && e.code || e)}`) }
+  if (errors.length) console.warn('hermes-loop: @deepseek-ai/dsh-tools 加载失败，技能打开器停用（' + errors.join(' | ') + '）')
+  return null
+}
+const dshTools = loadDshTools()
+const SKILL_OPEN_TOOL = 'skill_open'
+
+/**
+ * 构造只读技能打开器。`readSet` 由调用方持有：每次打开都会登记，写入侧的
+ * read-before-write 守卫据此判断"这个技能这次到底读到没有"。
+ */
+function makeSkillOpenerTool({ readSet, root }) {
+  if (dshTools === null || typeof dshTools.defineTool !== 'function') return undefined
+  return dshTools.defineTool({
+    name: SKILL_OPEN_TOOL,
+    description: 'Open the full text of one skill in the local skill library by its exact name. Returns baseHash + baseDescription followed by the complete SKILL.md. Call it before patching or merging that skill.',
+    parameters: { name: { type: 'string', required: true } },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: String(value) }],
+    },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      const name = args !== null && typeof args === 'object' && typeof args.name === 'string' ? args.name : ''
+      if (!KEbab_NAME_RE.test(name)) throw new Error(`skill_open: invalid skill name "${name}"`)
+      let raw
+      try { raw = await fsP.readFile(join(root, name, 'SKILL.md'), 'utf8') } catch {
+        throw new Error(`skill_open: skill "${name}" is not in the local skill library`)
+      }
+      // 只有完整读到才算"已读"：截断返回时绝不登记，否则"改前必读"守卫会把
+      // 只读了多半个技能当成读全（评审 B1 的复现路径）。
+      const truncated = raw.length > SKILL_OPEN_MAX_CHARS
+      if (!truncated && readSet !== undefined) readSet.add(name)
+      const capped = truncated
+        ? raw.slice(0, SKILL_OPEN_MAX_CHARS) + '\n…（正文过长已截断：本次不算读到全文，不能改这个技能）'
+        : raw
+      const readFlag = truncated ? 'read: partial（截断，不可写入）' : 'read: full'
+      return `skill: ${name}\n${readFlag}\nbaseHash: ${sha256(raw)}\nbaseDescription: ${JSON.stringify(descriptionOf(raw) || '')}\n\n${capped}`
+    },
+  })
+}
+const SKILL_OPEN_MAX_CHARS = 64 * 1024
 
 const KEbab_NAME_RE = /^[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*$/u
 const DESCRIPTION_MAX = 500
@@ -247,6 +303,15 @@ const DEFAULTS = {
   userCharLimit: 1375,        // ≈500 tok
   // ── 工作区记忆（design §13，v0.6）：项目事实沉到 per-cwd 库，全局库只留跨项目约定。
   // 无开关、常开；落全局还是落工作区由复盘 agent 经结论的 scope 字段决定 ──
+  // ── 整理通道（v0.7）：把同类窄技能并进一个伞形技能，自动跑不审批 ──
+  // 默认关闭：打开后会真的改写技能文件（有 git 版本可回退）。只整理本插件自建、
+  // 且是单文件的技能；手写技能与内置技能一律不碰。
+  curatorMergeEnabled: false,
+  curatorMergeIntervalHours: 168,  // 7 天；手动按钮不受此限
+  curatorMergeMaxClusters: 2,      // 单次最多整理几个簇（每个簇一次模型调用）
+  curatorMergeMaxMembers: 4,       // 单簇最多几个成员（含伞形）
+  curatorMergeMinScore: 0.2,       // 候选线索的相似度下限（只是线索门槛，不是合并判据）
+  curatorGit: true,                // 整理前后各提交一次 git，历史可回退
 }
 
 // 0.1.7 settings 服务：字段标 .volatile() 才能被设置 UI 投影、才能经
@@ -278,6 +343,12 @@ function settingsSchema(S) {
     userProfileEnabled: S.boolean().default(false).volatile(),
     memoryCharLimit: S.number().min(200).default(2200).volatile(),
     userCharLimit: S.number().min(200).default(1375).volatile(),
+    curatorMergeEnabled: S.boolean().default(false).volatile(),
+    curatorMergeIntervalHours: S.number().min(1).default(168).volatile(),
+    curatorMergeMaxClusters: S.number().min(1).max(10).default(2).volatile(),
+    curatorMergeMaxMembers: S.number().min(2).max(8).default(4).volatile(),
+    curatorMergeMinScore: S.number().min(0).max(1).default(0.2).volatile(),
+    curatorGit: S.boolean().default(true).volatile(),
   })
 }
 // 0.1.7 loader 通过 entry.fiber.runtime.Config 自动发现 schema，必须在模块顶层导出。
@@ -629,6 +700,218 @@ function setModelInvocation(content, modelInvocable) {
   return [...lines.slice(0, 1), ...kept, ...lines.slice(closer)].join('\n')
 }
 
+// ── 技能库扫描（v0.7）：目录改由扫盘得到，不再依赖作用域读法 ──────────────
+// 复盘原先用 ctx.skills.snapshot({cwd}) 取目录：插件 ctx 没有作用域，读到的只是
+// 全局层（实测恒为 6 个内置技能）；用户库挂在 agent 预设层，进不来——它自己建的
+// 20 多个技能一次都没出现在清单里（2026-11-27 账本实证：42 次复盘 catalogSize 恒为 6）。
+// writer 本来就只认全局库，所以目录来源改成直接扫盘，与 writer 的视野严格一致。
+const MERGE_MEMBER_BODY_CAP = 12 * 1024
+const MERGE_BODY_CAP = 24 * 1024
+const MERGE_DESC_MAX = 500
+// 手写技能可能写成 true / 'true' / "true" / 带行尾注释——按 YAML 真值宽松识别
+const DISABLE_INVOCATION_RE = /(^|\n)disable-model-invocation:\s*(?:true|'true'|"true")\s*(?:#.*)?(\n|$)/i
+
+/** 解析扫盘得到的一行技能（名字用目录名：writer 与面板都按目录名定位）。 */
+async function scanSkillLibrary(root) {
+  let entries
+  try { entries = await fsP.readdir(root, { withFileTypes: true }) } catch { return [] }
+  const out = []
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+    const dir = join(root, entry.name)
+    let raw
+    try { raw = await fsP.readFile(join(dir, 'SKILL.md'), 'utf8') } catch { continue }
+    let hasSupportFiles = false
+    try {
+      const kids = await fsP.readdir(dir, { withFileTypes: true })
+      hasSupportFiles = kids.some((k) => k.isDirectory() && !k.name.startsWith('.'))
+    } catch { /* 目录读不了就按单文件处理 */ }
+    out.push({
+      name: entry.name,
+      dir,
+      description: descriptionOf(raw) || '',
+      body: raw,
+      modelInvocable: !DISABLE_INVOCATION_RE.test(raw),
+      hasSupportFiles,
+    })
+  }
+  out.sort((a, b) => a.name.localeCompare(b.name))
+  return out
+}
+
+// ── 相似度线索（纯函数，零成本；判断"该不该合并"永远交给模型）──────────────
+// 中文技能名没有英文那种共同前缀，Hermes 的"前缀分簇"在这里失效。代码只做一件
+// 便宜的粗筛：把名字的二元组相似度与描述的二元组覆盖率加权，给出"值得看一眼"的
+// 候选对。它不是结论——阈值调低是为了宁可多给线索，最终同不同类由模型按内容判。
+function charBigrams(text) {
+  const clean = String(text || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
+  const grams = new Set()
+  for (let i = 0; i + 1 < clean.length; i += 1) grams.add(clean.slice(i, i + 2))
+  return grams
+}
+
+function jaccardSets(a, b) {
+  if (a.size === 0 || b.size === 0) return 0
+  let inter = 0
+  for (const gram of a) if (b.has(gram)) inter += 1
+  const union = a.size + b.size - inter
+  return union === 0 ? 0 : inter / union
+}
+
+/** 覆盖率（交集 ÷ 较短一方）：长短悬殊时比 Jaccard 更合适。 */
+function overlapSets(a, b) {
+  if (a.size === 0 || b.size === 0) return 0
+  let inter = 0
+  for (const gram of a) if (b.has(gram)) inter += 1
+  return inter / Math.min(a.size, b.size)
+}
+
+/** 0.7×名字相似 + 0.3×描述覆盖率。实测本机库：最相近的一对 0.36，常用阈值 0.3。 */
+function skillSimilarity(a, b) {
+  const nameScore = jaccardSets(charBigrams(a.name), charBigrams(b.name))
+  const descScore = overlapSets(charBigrams(a.description), charBigrams(b.description))
+  return 0.7 * nameScore + 0.3 * descScore
+}
+
+/**
+ * 给出"值得模型看一眼"的候选对，按分数降序、最多 `max` 条。这是线索不是结论：
+ * 模型拿到全库清单 + 这些线索后自己决定并哪几组（并且要先用打开器读全文）。
+ */
+function candidatePairs(entries, { floor = 0.2, max = 12 } = {}) {
+  const pairs = []
+  for (let i = 0; i < entries.length; i += 1) {
+    for (let j = i + 1; j < entries.length; j += 1) {
+      const score = skillSimilarity(entries[i], entries[j])
+      if (score >= floor) pairs.push({ a: entries[i].name, b: entries[j].name, score })
+    }
+  }
+  pairs.sort((x, y) => y.score - x.score)
+  return pairs.slice(0, Math.max(0, max))
+}
+
+// ── 合并结论（整理通道的产物）：解析与落盘 ──────────────────────────────
+function mergeConclusionString(value) {
+  return typeof value === 'string' ? value : ''
+}
+
+/**
+ * 解析一轮整理结论：{action:'merge', plans:[...]} 或 {action:'nothing'}。
+ * 与复盘结论同款 fail-closed：单条 plan 畸形只丢该条，整块畸形才返回 undefined。
+ * 语义校验（归属、是否读过、hash 对不对）不在这里做——那需要运行期上下文。
+ */
+function parseMergeConclusion(text, { maxPlans = 2, maxMembers = 4 } = {}) {
+  const jsonText = extractFencedJson(text)
+  if (jsonText === undefined) return undefined
+  let parsed
+  try { parsed = JSON.parse(jsonText) } catch { return undefined }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const rationale = mergeConclusionString(parsed.rationale)
+  if (parsed.action === 'nothing') return { action: 'nothing', rationale }
+  if (parsed.action !== 'merge') return undefined
+  if (!Array.isArray(parsed.plans)) return undefined
+  const plans = []
+  for (const raw of parsed.plans) {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue
+    if (typeof raw.umbrella !== 'string' || !KEbab_NAME_RE.test(raw.umbrella)) continue
+    if (!Array.isArray(raw.absorb)) continue
+    const absorb = [...new Set(raw.absorb.filter((name) => typeof name === 'string' && KEbab_NAME_RE.test(name)))]
+    if (absorb.length === 0 || absorb.length > maxMembers) continue
+    if (absorb.includes(raw.umbrella)) continue
+    if (typeof raw.body !== 'string' || raw.body.trim() === '' || raw.body.length > MERGE_BODY_CAP) continue
+    if (typeof raw.description !== 'string' || raw.description.trim() === '') continue
+    const plan = {
+      umbrella: raw.umbrella,
+      absorb,
+      description: raw.description.trim().slice(0, MERGE_DESC_MAX),
+      body: raw.body,
+      rationale: mergeConclusionString(raw.rationale),
+    }
+    if (typeof raw.baseHash === 'string' && raw.baseHash !== '') plan.baseHash = raw.baseHash
+    plans.push(plan)
+    if (plans.length >= Math.max(1, maxPlans)) break
+  }
+  if (plans.length === 0) return undefined
+  return { action: 'merge', plans, rationale }
+}
+
+/**
+ * 执行合并：先按 CAS 校验伞形没被别人动过，再原子写伞形正文，最后把被吸收者翻成
+ * "模型不可见"。绝不删除任何文件——归档只是加一个 frontmatter 键，面板/CLI 可撤销。
+ * 状态登记（curator 状态、吸收对照表）由调用方负责，本函数只碰文件。
+ */
+async function applyMerge(conclusion, { globalDir, now = new Date().toISOString() } = {}) {
+  const targetFile = join(globalDir, conclusion.umbrella, 'SKILL.md')
+  let current
+  try { current = await fsP.readFile(targetFile, 'utf8') } catch {
+    return { result: 'umbrella-missing', umbrella: conclusion.umbrella }
+  }
+  if (conclusion.baseHash !== undefined && sha256(current) !== conclusion.baseHash) {
+    return { result: 'cas-conflict', umbrella: conclusion.umbrella }
+  }
+  const content = mergeFrontmatter(current, conclusion.umbrella, conclusion.description, conclusion.body)
+  await atomicWrite(targetFile, content)
+  const absorbed = []
+  const missing = []
+  const failed = []
+  for (const name of conclusion.absorb) {
+    const file = join(globalDir, name, 'SKILL.md')
+    let raw
+    try { raw = await fsP.readFile(file, 'utf8') } catch { missing.push(name); continue }
+    try {
+      await atomicWrite(file, setModelInvocation(raw, false))
+      absorbed.push(name)
+    } catch { failed.push(name) }
+  }
+  return { result: 'merged', umbrella: conclusion.umbrella, path: targetFile, absorbed, missing, failed, at: now }
+}
+
+// ── 技能库 git 版本（v0.7）：每次整理都留一个可回退的提交 ────────────────
+// 不用自造快照：`git log`/`git revert` 就是历史与撤销。git 缺席或目录不可写都按
+// 无版本处理（记一行审计），绝不因此中断整理。
+async function gitSkills(dir, args, { timeout = 20000 } = {}) {
+  const { execFile } = require('node:child_process')
+  const { promisify } = require('node:util')
+  const run = promisify(execFile)
+  const { stdout } = await run('git', ['-C', dir, ...args], { timeout, maxBuffer: 4 * 1024 * 1024 })
+  return String(stdout || '')
+}
+
+async function ensureSkillsRepo(dir) {
+  const target = resolve(dir)
+  try {
+    // 只在"这个目录自己就是仓库根"时复用；技能目录落在别人的仓库里（把 ~/.dsh
+    // 纳入 dotfiles 很常见）时不能往那个仓库提交——建嵌套仓库，范围锁在本目录。
+    const top = (await gitSkills(dir, ['rev-parse', '--show-toplevel'])).trim()
+    if (top !== '' && resolve(top) === target) return { ok: true }
+  } catch { /* 不是仓库：往下初始化 */ }
+  try {
+    await gitSkills(dir, ['init', '-q'])
+    await gitSkills(dir, ['config', 'user.name', 'hermes-loop'])
+    await gitSkills(dir, ['config', 'user.email', 'hermes-loop@local'])
+    return { ok: true, initialized: true }
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e).slice(0, 200) }
+  }
+}
+
+async function commitSkills(dir, message) {
+  try {
+    await gitSkills(dir, ['add', '-A', '--', '.'])
+    const staged = await gitSkills(dir, ['diff', '--cached', '--name-only'])
+    // 兜底：暂存区里出现上级路径说明范围被拉扯开了，宁可不提交
+    if (staged.split('\n').some((line) => line.trim().startsWith('../'))) {
+      return { committed: false, error: 'staged-outside-scope' }
+    }
+    const status = await gitSkills(dir, ['status', '--porcelain'])
+    if (status.trim() === '') return { committed: false }
+    await gitSkills(dir, ['commit', '-q', '-m', message])
+    const sha = (await gitSkills(dir, ['rev-parse', '--short', 'HEAD'])).trim()
+    return { committed: true, sha }
+  } catch (e) {
+    return { committed: false, error: String((e && e.message) || e).slice(0, 200) }
+  }
+}
+
 const DAY_MS = 24 * 60 * 60 * 1000
 
 /** 纠正词表解析：逗号/顿号/分号/换行分隔，小写化，去空。 */
@@ -824,6 +1107,8 @@ const REVIEW_INPUT_TEXT = {
     reasoning: '（推理中）',
     transcriptTruncated: '…（早段已按保尾策略截断）',
     emptyCatalog: '（当前无可用 skill）',
+    fullRead: 'read: full',
+    partialRead: 'read: partial（截断注入，不算读到全文：改它之前必须先 skill_open）',
     truncated: '\n…（截断）',
   },
   en: {
@@ -833,6 +1118,8 @@ const REVIEW_INPUT_TEXT = {
     reasoning: '(reasoning)',
     transcriptTruncated: '…(earlier messages dropped; tail kept)',
     emptyCatalog: '(no skills available)',
+    fullRead: 'read: full',
+    partialRead: 'read: partial (truncated injection — NOT a full read; call skill_open before changing it)',
     truncated: '\n… (truncated)',
   },
 }
@@ -914,6 +1201,12 @@ function sanitizeSettingsPatch(patch) {
   if (typeof patch.userProfileEnabled === 'boolean') out.userProfileEnabled = patch.userProfileEnabled
   num('memoryCharLimit', 200)
   num('userCharLimit', 200)
+  if (typeof patch.curatorMergeEnabled === 'boolean') out.curatorMergeEnabled = patch.curatorMergeEnabled
+  num('curatorMergeIntervalHours', 1)
+  num('curatorMergeMaxClusters', 1, 10)
+  num('curatorMergeMaxMembers', 2, 8)
+  num('curatorMergeMinScore', 0, 1)
+  if (typeof patch.curatorGit === 'boolean') out.curatorGit = patch.curatorGit
   return out
 }
 
@@ -1004,6 +1297,9 @@ const REVIEW_PROMPT_TEXT = {
     '2. PATCH 既有 class-level umbrella skill（见下方清单）；',
     '3. 都不覆盖才 CREATE 新 skill。',
     '',
+    '## 改前必读',
+    '改任何既有 skill 之前，先用 skill_open 打开它的全文；本轮没读过的技能，写入守卫会直接拒绝。patch 的 baseHash 用 skill_open 返回的值。',
+    '',
     '## 命名纪律',
     'kebab-case class-level 名字。禁止 PR 号、错误串、一次性代号（fix-X / debug-Y 之类）。',
     '如果名字只对今天的任务有意义，那就是错的——回到优先序 1/2 去扩写既有 skill。',
@@ -1075,6 +1371,9 @@ const REVIEW_PROMPT_TEXT = {
     '2. PATCH an existing class-level umbrella skill (see the catalog below);',
     '3. Only when neither covers it, CREATE a new skill.',
     '',
+    '## Read before write',
+    'Before patching an existing skill, open it with skill_open; a patch whose target was never read in this review is refused. Use the baseHash that skill_open returned.',
+    '',
     '## Naming discipline',
     'Use kebab-case class-level names. No PR numbers, error strings, or one-off codenames (fix-X / debug-Y style).',
     'If the name only makes sense for today\'s task, it is wrong — go back to priority 1/2 and extend an existing skill instead.',
@@ -1135,6 +1434,107 @@ function reviewPrompt(eff = {}, lang) {
 }
 
 /**
+ * 整理轮 prompt（v0.7）。规矩对齐上游 Hermes 的伞形合并（agent/curator.py 的
+ * CURATOR_REVIEW_PROMPT），但只保留"并进已有技能"这一条动作——DSH 这边没有
+ * references/templates/scripts 那套多文件包，凭空新建伞形也最容易造出没人用的技能。
+ */
+const MERGE_PROMPT_TEXT = {
+  zh: (maxPlans) => [
+    '你是技能库整理员：这一轮挑出真正同类的几组技能，把每组并进一个伞形技能（umbrella）。',
+    '',
+    '目标形状：类级技能——一个伞形技能带若干分节，胜于五个窄兄弟。技能库被一堆"一次会话一个技能"的碎片填满，是失败，不是功能。',
+    '',
+    '## 硬规矩',
+    '1. 只允许"并进已有技能"：伞形必须是下面清单里已有的名字，且带"可整理"标记。不许新起名字，不许新建技能。',
+    '2. 不许删除任何技能；被吸收者只会被隐藏（文件保留，可随时恢复）。',
+    '3. 不要用调用次数判断该不该合并——计数器不可靠，判断看内容。',
+    '4. "每个技能触发场景不同"不是保留理由。判断标准是：一个维护者会把它写成几个技能，还是一个技能带几个分节。',
+    '5. 要蒸馏不要搬运：重复的规则合成一条，去掉事故叙述、日期、PR 号、一次性细节；伞形里已有的正确内容必须保留。',
+    '6. 被吸收者独有的操作细节要落进对应分节，不许丢。',
+    '7. 每组给一条 description，一句话说清"什么场景用它"。',
+    `8. 一次最多输出 ${Math.max(1, maxPlans)} 组；宁可少并不硬凑。确实没有同类，就输出 nothing。`,
+    '',
+    '## 读全文（硬性）',
+    '清单只给名字与描述，够不够合并看不出来——合并前必须先用 skill_open 打开伞形与被吸收技能的全文；下面已送达全文的技能视为已读。没读过的技能，不许并、不许改。',
+    '伞形的 baseHash 必须来自 skill_open 的返回值（已送达全文的用其注入值）；正文必须基于读到的全文修改，保留正确内容，只改需要改的。',
+    '',
+    '## 输出协议（严格遵守）',
+    '只输出一个 fenced JSON 代码块，不要输出其他任何文字：',
+    '```json',
+    '{ "action": "merge",',
+    '  "plans": [',
+    '    { "umbrella": "已有技能名",',
+    '      "baseHash": "<skill_open 返回的伞形 baseHash>",',
+    '      "absorb": ["被吸收的技能名", "..."],',
+    '      "description": "≤500 字符，伞形描述",',
+    '      "body": "伞形完整正文，不含 frontmatter",',
+    '      "rationale": "一句话：为什么这样并" }',
+    '  ] }',
+    '```',
+    '没有可合并的就输出 {"action":"nothing","rationale":"…"}。',
+    'body 章节规范：When to Use / Prerequisites / Procedure / Pitfalls / Verification。',
+    'body 内如需代码块，围栏一律用四个反引号或四个波浪号，绝不能用与结论相同的三反引号。',
+    REVIEW_LANGUAGE_DIRECTIVE.zh,
+  ],
+  en: (maxPlans) => [
+    'You are the skill-library consolidator: in this pass, pick the genuinely same-class groups and merge each into one umbrella skill.',
+    '',
+    'Target shape: CLASS-LEVEL skills — one umbrella with labeled subsections beats five narrow siblings. A library filled with one-session-one-skill fragments is a FAILURE, not a feature.',
+    '',
+    '## Hard rules',
+    '1. Merge INTO AN EXISTING skill only: the umbrella must be a name from the catalog below marked consolidatable. Do not invent a name, do not create a skill.',
+    '2. Never delete a skill; absorbed skills are only hidden (the file stays and can be restored).',
+    '3. Do not use call counters to decide — counters are unreliable; judge by content.',
+    '4. "Each skill has a distinct trigger" is not a reason to keep it. The test is: would a maintainer write this as N skills, or as one skill with N labeled subsections?',
+    '5. Distill, do not move: identical rules collapse into one, incident narration, dates, PR numbers and one-off detail are dropped; existing correct content must survive.',
+    "6. Each absorbed skill's unique operational detail must land in a labeled section — nothing lost.",
+    '7. Give each group a description: one sentence stating when to use it.',
+    `8. Output at most ${Math.max(1, maxPlans)} group(s) per pass; fewer is better than forced. If nothing genuinely belongs together, output nothing.`,
+    '',
+    '## Read before write (mandatory)',
+    'The catalog only carries names and descriptions — that is not enough to merge on. Before merging, call skill_open on the umbrella and on every skill you absorb; full texts delivered below count as read. Skills you have not read may not be merged or modified.',
+    "A plan must echo the umbrella's baseHash exactly as skill_open returned it (for delivered texts, the injected value); the body must be derived from the text you read — keep what is correct, change only what must change.",
+    '',
+    '## Output protocol (strictly obey)',
+    'Output one fenced JSON code block and nothing else:',
+    '```json',
+    '{ "action": "merge",',
+    '  "plans": [',
+    '    { "umbrella": "existing skill name",',
+    '      "baseHash": "<the umbrella baseHash returned by skill_open>",',
+    '      "absorb": ["skill name to absorb", "..."],',
+    '      "description": "≤500 characters, the umbrella description",',
+    '      "body": "complete umbrella body, without frontmatter",',
+    '      "rationale": "one sentence: why merge this way" }',
+    '  ] }',
+    '```',
+    'If nothing merges, output {"action":"nothing","rationale":"…"}.',
+    'Body section convention: When to Use / Prerequisites / Procedure / Pitfalls / Verification.',
+    'If the body needs code blocks, fence them with four backticks or four tildes — never the same triple-backtick fence as the conclusion.',
+    REVIEW_LANGUAGE_DIRECTIVE.en,
+  ],
+}
+
+const MERGE_INPUT_TEXT = {
+  zh: {
+    catalog: '可整理技能清单（名字: 描述；标"不可整理"的一律不许动）',
+    hints: '程序按字面相似度给出的候选对（只是线索，不是结论；同不同类由你按内容判断）',
+    emptyHints: '（没有字面相近的候选对——如有把握，也可以自己从清单里找同类）',
+    delivered: '候选对的全文（已送达 = 已读）',
+  },
+  en: {
+    catalog: 'Consolidatable skills (name: description; anything marked not-consolidatable must not be touched)',
+    hints: 'Candidate pairs the code suggested by literal similarity (hints only, not a verdict; judge sameness by content)',
+    emptyHints: '(no literally-similar pairs — you may still find a class yourself from the catalog)',
+    delivered: 'Full text of the hinted pairs (delivered = already read)',
+  },
+}
+
+function mergePrompt(lang, maxPlans = 0) {
+  return MERGE_PROMPT_TEXT[languageOf(lang)](maxPlans).join('\n')
+}
+
+/**
  * Render the "current memory entries" block injected into a review run.
  *
  * Split out of the review runner so the zh output can be compared against the
@@ -1187,6 +1587,11 @@ module.exports = {
     descriptionOf, stripFrontmatter, atomicWrite, DEFAULTS, dshHome, globalSkillsDir, pendingDir,
     setModelInvocation, curatorTransitions, parseCorrectionWords, matchCorrectionWord, sanitizeSettingsPatch,
     settingsSchema, Config,
+    // v0.7 整理通道（导出供单测：扫盘、分簇、结论解析、落盘、git）
+    scanSkillLibrary, charBigrams, jaccardSets, overlapSets, skillSimilarity, candidatePairs,
+    parseMergeConclusion, applyMerge, mergePrompt, makeSkillOpenerTool,
+    ensureSkillsRepo, commitSkills, gitSkills, MERGE_PROMPT_TEXT, MERGE_INPUT_TEXT,
+    SKILL_OPEN_TOOL,
     memoryDir, memoryStoreFile, memoryStoreEnabled, memoryStoreLimit, normalizeEntry,
     parseMemoryEntries, serializeMemoryEntries, scanMemoryEntry, planMemoryChange,
     applyMemoryConclusion, renderMemoryContext, renderReviewMemoryBlock,
@@ -1372,8 +1777,17 @@ module.exports = {
     const usageFile = () => join(dshHome(), 'hermes-loop', 'usage.json')
     const usage = new Map()
     const catalogSeen = new Map()
-    const curatorSkills = new Map() // name → { createdAt, state: active|stale|archived, lastRestoredAt? }
+    const curatorSkills = new Map() // name → { createdAt, state: active|stale|archived, lastRestoredAt?, absorbedInto?, absorbedAt? }
     const curatorMeta = { lastRunAt: undefined, runCount: 0, lastSummary: undefined }
+    // 整理通道状态（v0.7）：与巡检同一份 usage.json 持久化，面板读同一份快照
+    const mergeMeta = { lastRunAt: undefined, runCount: 0, lastSummary: undefined }
+    const mergeRecent = [] // 最近整理记录（面板展示 + 审计），尾部保留 20 条
+    let mergeRunning = false
+    /** 已吸收的技能名 → 伞形技能名（不看 state：状态可能被人手动改回 active）。 */
+    const absorbedIntoOf = (name) => {
+      const rec = curatorSkills.get(name)
+      return rec !== undefined && typeof rec.absorbedInto === 'string' && rec.absorbedInto !== '' ? rec.absorbedInto : undefined
+    }
     let usageFlushTimer = null
     let usageReady = false
     const usageLoaded = fsP.readFile(usageFile(), 'utf8').then((raw) => {
@@ -1396,6 +1810,14 @@ module.exports = {
       for (const [name, rec] of Object.entries((parsed.curator && parsed.curator.skills) || {})) { if (!curatorSkills.has(name)) curatorSkills.set(name, rec) }
       Object.assign(curatorMeta, parsed.curator || {})
       delete curatorMeta.skills
+      // 整理通道的持久态（v0.7）：与巡检同文件、同一次原子写
+      const savedMerge = parsed.merge && typeof parsed.merge === 'object' ? parsed.merge : {}
+      if (typeof savedMerge.lastRunAt === 'string') mergeMeta.lastRunAt = savedMerge.lastRunAt
+      if (typeof savedMerge.runCount === 'number') mergeMeta.runCount = savedMerge.runCount
+      if (typeof savedMerge.lastSummary === 'string') mergeMeta.lastSummary = savedMerge.lastSummary
+      if (Array.isArray(savedMerge.recent)) {
+        for (const row of savedMerge.recent.slice(-20)) if (row && typeof row === 'object') mergeRecent.push(row)
+      }
     }).catch(() => {}).then(() => { usageReady = true })
     const flushUsage = () => {
       // 加载完成前绝不写盘——近乎空的内存态会盖掉磁盘上完好的 usage.json
@@ -1405,6 +1827,7 @@ module.exports = {
         usage: Object.fromEntries(usage),
         catalog: Object.fromEntries(catalogSeen),
         curator: { ...curatorMeta, skills: Object.fromEntries(curatorSkills) },
+        merge: { ...mergeMeta, recent: mergeRecent.slice(-20) },
       }, null, 2))
       write.catch((e) => trace('usage-flush-failed', { message: String(e && e.message || e) }))
       return write
@@ -1440,6 +1863,8 @@ module.exports = {
     const runCuratorPass = async (manual = false) => {
       await usageLoaded
       const eff = effective()
+      // 总开关关闭时，巡检与整理连手动也不跑（"关了就全关"）：两者都会改技能文件
+      if (eff.enabled === false) return { skipped: 'plugin-disabled' }
       if (!eff.curatorEnabled) return { skipped: 'disabled' }
       if (!manual) {
         if (curatorMeta.lastRunAt === undefined) {
@@ -1502,6 +1927,10 @@ module.exports = {
       } catch { note = 'file missing; record restored only' }
       rec.state = 'active'
       rec.lastRestoredAt = new Date().toISOString()
+      // 撤销吸收（v0.7）：恢复即声明"这个技能重新独立"，否则写入守卫会一直按
+      // "已并入 X"拒绝它的修改，整理过的东西就再也修不动了
+      delete rec.absorbedInto
+      delete rec.absorbedAt
       try { await flushUsage() } catch {}
       refreshInvocable() // 恢复会移除治理键——后台刷 modelInvocable 缓存，状态列尽快对上
       trace('curator-restore', { skill: name, note })
@@ -1552,6 +1981,281 @@ module.exports = {
       if (typeof timer.unref === 'function') timer.unref()
       return () => clearInterval(timer)
     }, 'hermes-loop: curator interval')
+
+    // ── 整理通道（v0.7）：同类窄技能 → 伞形技能，一轮一个 agent，自动跑不审批 ──
+    // 与"巡检"分开：巡检只按时间标状态、不动内容；整理才改写正文。规矩抄 Hermes 的
+    // 伞形合并，做法因地制宜——零工具 agent（只多一个只读打开器）+ 代码落盘，因为
+    // DSH 没有带账本的技能写工具，写盘方本来就是插件自己。
+    const mergePassPrompt = (lang, eff, libraryNow, pairs, delivered) => {
+      const MT = MERGE_INPUT_TEXT[languageOf(lang)]
+      const catalogText = libraryNow
+        .filter((s) => s.modelInvocable)
+        .map((s) => `- ${s.name}: ${s.description.slice(0, eff.catalogDescriptionMax)}${curatorSkills.has(s.name) ? '（可整理）' : '（不可整理）'}`)
+        .join('\n')
+      const hintText = pairs.length > 0
+        ? pairs.map((p) => `- ${p.a} ⇄ ${p.b}（相似度 ${p.score.toFixed(2)}）`).join('\n')
+        : MT.emptyHints
+      const deliveredText = delivered.length > 0
+        ? delivered.map((s) => {
+          const body = s.body.length > MERGE_MEMBER_BODY_CAP ? s.body.slice(0, MERGE_MEMBER_BODY_CAP) + '\n…（截断）' : s.body
+          return `### skill: ${s.name}\nbaseHash: ${sha256(s.body)}\nbaseDescription: ${JSON.stringify(s.description)}\n\n${body}`
+        }).join('\n\n---\n\n')
+        : ''
+      return [
+        mergePrompt(lang, eff.curatorMergeMaxClusters),
+        '\n## ' + MT.catalog + '\n' + catalogText,
+        '\n## ' + MT.hints + '\n' + hintText,
+        deliveredText !== '' ? '\n## ' + MT.delivered + '\n' + deliveredText : '',
+      ].filter(Boolean).join('\n\n')
+    }
+
+    /**
+     * 跑一次整理 agent：给全库清单 + 代码线索，让它自己用打开器读全文、输出合并方案。
+     * 返回 { finalText, readSet }；创建/超时/异常都返回 undefined（这一轮跳过）。
+     */
+    const runMergeAgent = async ({ prompt, root, eff, seedRead }) => {
+      // 送达全文 = 已读：没有打开器时（宿主 dsh-tools 加载不到）靠注入候选对全文兜底，
+      // 否则"改前必读"守卫会把每一轮都拒掉。
+      const readSet = new Set(Array.isArray(seedRead) ? seedRead : [])
+      const selection = ctx.agentDefaultModel.currentSelection()
+      const controller = new AbortController()
+      const timeout = setTimeout(() => controller.abort(), Math.max(30, eff.reviewTimeoutSec) * 1000)
+      if (typeof timeout.unref === 'function') timeout.unref()
+      let handle
+      try {
+        handle = await ctx.agents.create({
+          sessionId: 'hermes-loop-merge-' + randomUUID(),
+          meta: { agentPreset: 'standard', origin: 'subagent' },
+          agentOptions: { provider: eff.provider || selection.provider, model: eff.model || selection.model },
+          setup: (agentCtx) => {
+            agentCtx.tools.restrict({ allow: [] })
+            try {
+              const opener = makeSkillOpenerTool({ readSet, root })
+              if (opener !== undefined) agentCtx.tools.register(opener)
+            } catch (e) { ctx.logger.warn(`hermes-loop: skill opener 注册失败（整理轮）：${e && e.message}`) }
+          },
+        })
+        const agent = handle.agent
+        if (controller.signal.aborted) return undefined
+        const onAbort = () => { try { agent.cancel({ kind: 'parent' }) } catch {} }
+        controller.signal.addEventListener('abort', onAbort, { once: true })
+        const firstSeq = agent.session.seq
+        let finalText = ''
+        const pump = () => {
+          const ses = agent.session
+          const evs = !ses ? [] : typeof ses.snapshotEvents === 'function' ? (ses.snapshotEvents() || []) : (Array.isArray(ses.events) ? ses.events : [])
+          for (const ev of evs) {
+            if (ev.seq < firstSeq) continue
+            if (ev.type === 'assistant/message' && ev.data && ev.data.message) {
+              const text = contentToText(ev.data.message.content)
+              if (text.trim() !== '') finalText = text
+            }
+          }
+        }
+        const timer = setInterval(pump, 300)
+        if (typeof timer.unref === 'function') timer.unref()
+        try {
+          agent.followup(makeUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }))
+          await agent.whenIdle()
+        } finally {
+          clearInterval(timer)
+          clearTimeout(timeout)
+          controller.signal.removeEventListener('abort', onAbort)
+          pump()
+        }
+        if (controller.signal.aborted) {
+          trace('merge-timeout', { read: [...readSet].length })
+          return undefined
+        }
+        return { finalText, readSet }
+      } catch (e) {
+        trace('merge-error', { message: String(e && e.message || e) })
+        ctx.logger.warn(`hermes-loop: merge agent failed: ${e && e.message}`)
+        return undefined
+      } finally {
+        clearTimeout(timeout)
+        if (handle) { try { await handle.dispose() } catch {} }
+      }
+    }
+
+    const runMergePass = async (manual = false) => {
+      await usageLoaded
+      const eff = effective()
+      if (eff.enabled === false) return { skipped: 'plugin-disabled' }
+      if (!manual && eff.curatorMergeEnabled !== true) return { skipped: 'merge-disabled' }
+      if (mergeRunning) return { skipped: 'busy' }
+      if (!manual) {
+        if (mergeMeta.lastRunAt === undefined) {
+          mergeMeta.lastRunAt = new Date().toISOString()
+          try { await flushUsage() } catch {}
+          return { skipped: 'seeded' }
+        }
+        if (Date.now() - Date.parse(mergeMeta.lastRunAt) < Math.max(1, eff.curatorMergeIntervalHours) * 3600 * 1000) {
+          return { skipped: 'interval' }
+        }
+      }
+      if (running !== null) return { skipped: 'review-in-flight' }
+      mergeRunning = true
+      const startedAt = new Date().toISOString()
+      mergeMeta.lastRunAt = startedAt
+      mergeMeta.runCount += 1
+      try { await flushUsage() } catch {}
+      const root = globalSkillsDir()
+      const lang = language()
+      trace('merge-start', { manual, at: startedAt })
+      try {
+        const library = await scanSkillLibrary(root)
+        // 可整理池：本插件自建 + 未归档 + 未被吸收 + 单文件（多文件包的搬迁 v0.7 不做）
+        const pool = library.filter((s) => {
+          const rec = curatorSkills.get(s.name)
+          if (rec === undefined) return false
+          if (rec.state === 'archived') return false
+          if (typeof rec.absorbedInto === 'string' && rec.absorbedInto !== '') return false
+          if (!s.modelInvocable) return false // 文件里已被隐藏的，不能当伞形（否则整组依旧隐藏）
+          if (s.hasSupportFiles) return false
+          // 与"送达全文"的上限严格一致：超过这个长度的技能送不完整，就不进可整理池
+          // （否则模型只读了多半个技能也会被判为已读，reviewer B1）。
+          return s.body.length <= MERGE_MEMBER_BODY_CAP
+        })
+        const pairs = candidatePairs(pool, { floor: eff.curatorMergeMinScore, max: 12 })
+        trace('merge-hints', { pool: pool.length, pairs: pairs.length })
+        if (pool.length < 2) {
+          mergeMeta.lastSummary = '可整理技能不足两个，本轮跳过'
+          mergeRecent.push({ at: startedAt, manual, skipped: 'no-candidates', applied: [] })
+          if (mergeRecent.length > 20) mergeRecent.splice(0, mergeRecent.length - 20)
+          try { await flushUsage() } catch {}
+          return { skipped: 'no-candidates', at: startedAt, pool: pool.length, applied: [] }
+        }
+        // 候选对成员全文随提示送达（送达即已读）：只靠"模型主动调打开器"才能过读守卫，
+        // 一旦它不调，整理就永远空转——这正是本插件被诟病的"名义有、实际不触发"。
+        // 打开器仍然保留，用于打开不在候选对里的伞形。上限 4 个技能、每个 12K 字符。
+        const byPoolName = new Map(pool.map((s) => [s.name, s]))
+        const byScoreOrder = []
+        for (const pair of pairs) {
+          for (const name of [pair.a, pair.b]) if (!byScoreOrder.includes(name)) byScoreOrder.push(name)
+        }
+        const delivered = byScoreOrder.map((name) => byPoolName.get(name)).filter(Boolean).slice(0, 4)
+        const prompt = mergePassPrompt(lang, eff, library, pairs, delivered)
+        let gitBefore
+        if (eff.curatorGit !== false) {
+          const repo = await ensureSkillsRepo(root)
+          if (repo.ok) gitBefore = await commitSkills(root, 'hermes-loop: 整理前快照')
+          else trace('merge-git-skip', { error: repo.error })
+        }
+        const run = await runMergeAgent({ prompt, root, eff, seedRead: delivered.map((s) => s.name) })
+        const applied = []
+        if (run !== undefined) {
+          const conclusion = parseMergeConclusion(run.finalText, {
+            maxPlans: Math.max(1, eff.curatorMergeMaxClusters),
+            maxMembers: Math.max(2, eff.curatorMergeMaxMembers),
+          })
+          if (conclusion === undefined) {
+            trace('merge-conclusion', { result: 'unparseable', head: run.finalText.slice(0, 160).replace(/\s+/g, ' ') })
+          } else if (conclusion.action === 'nothing') {
+            trace('merge-conclusion', { result: 'nothing', rationale: String(conclusion.rationale || '').slice(0, 300) })
+          } else {
+            const usable = new Set(pool.map((s) => s.name))
+            for (const plan of conclusion.plans) {
+              trace('merge-plan', {
+                umbrella: plan.umbrella, absorb: plan.absorb,
+                rationale: String(plan.rationale || '').slice(0, 300), bodyChars: plan.body.length,
+              })
+              // ── 归属守卫：只动本插件自建、未归档/未被吸收/单文件、且这次真读到过的技能 ──
+              // 伞形也必须来自可整理池：否则两条互相吸收的 plan 会把"被吸收者"当伞形再写一次，
+              // 结果整组内容都带 disable 键（reviewer major 2）。
+              if (!curatorSkills.has(plan.umbrella) || !usable.has(plan.umbrella)) {
+                applied.push({ result: 'refused', umbrella: plan.umbrella, reason: 'umbrella-not-consolidatable' })
+                continue
+              }
+              const absorb = plan.absorb.filter((name) => usable.has(name) && name !== plan.umbrella)
+              if (absorb.length === 0) {
+                applied.push({ result: 'refused', umbrella: plan.umbrella, reason: 'nothing-consolidatable-to-absorb' })
+                continue
+              }
+              const unread = [plan.umbrella, ...absorb].filter((name) => !run.readSet.has(name))
+              if (unread.length > 0) {
+                applied.push({ result: 'refused', umbrella: plan.umbrella, reason: 'unread', skills: unread })
+                continue
+              }
+              if (plan.baseHash === undefined) {
+                applied.push({ result: 'refused', umbrella: plan.umbrella, reason: 'no-base-hash' })
+                continue
+              }
+              const outcome = await applyMerge({ ...plan, absorb }, { globalDir: root })
+              trace('merge-outcome', { umbrella: plan.umbrella, absorb, ...outcome })
+              if (outcome.result !== 'merged') {
+                applied.push({ result: outcome.result, umbrella: plan.umbrella, reason: outcome.result })
+                continue
+              }
+              const at = new Date().toISOString()
+              // 伞形同样退出本轮可用集：plan1 已把乙写进甲，plan2 再把甲并进丁时，
+              // 丁的正文不会包含乙（模型没读过改写后的甲）→ 乙凭空消失（R2 小项）
+              usable.delete(plan.umbrella)
+              for (const name of outcome.absorbed) {
+                usable.delete(name)
+                const rec = curatorSkills.get(name)
+                if (rec === undefined) continue
+                rec.state = 'archived'
+                rec.absorbedInto = plan.umbrella
+                rec.absorbedAt = at
+              }
+              refreshInvocable() // 被吸收者被隐藏——后台刷一次可见性缓存，面板状态立刻对上
+              applied.push({
+                result: 'merged', umbrella: plan.umbrella, absorbed: outcome.absorbed,
+                missing: outcome.missing, failed: outcome.failed, reason: plan.rationale, at,
+              })
+            }
+          }
+        }
+        const mergedRows = applied.filter((a) => a.result === 'merged')
+        if (mergedRows.length > 0) {
+          // 记账写进技能目录里的点文件（不是 .md，不会被当技能扫到），跟着提交一起版本化：
+          // 单纯 git revert 只回滚文件，记账则在同一次提交里一起回来（reviewer minor）。
+          const logLine = JSON.stringify({
+            at: startedAt,
+            manual,
+            merges: mergedRows.map((a) => ({ umbrella: a.umbrella, absorbed: a.absorbed, failed: a.failed, reason: a.reason })),
+            gitBefore: gitBefore && gitBefore.sha ? gitBefore.sha : undefined,
+          }) + '\n'
+          try { await fsP.appendFile(join(root, '.hermes-loop-merges.jsonl'), logLine, 'utf8') } catch { /* 记账失败不影响整理结果 */ }
+        }
+        let gitAfter
+        if (eff.curatorGit !== false && mergedRows.length > 0) {
+          gitAfter = await commitSkills(root, 'hermes-loop: 整理 ' + mergedRows
+            .map((a) => `${a.absorbed.join('、')} 并进 ${a.umbrella}`).join('；'))
+        }
+        const failedRows = mergedRows.filter((a) => Array.isArray(a.failed) && a.failed.length > 0)
+        mergeMeta.lastSummary = mergedRows.length === 0
+          ? '本轮没有合并（模型判定无需整理或被守卫拒绝）'
+          : `合并 ${mergedRows.length} 组：` + mergedRows.map((a) => `${a.absorbed.join('、')} → ${a.umbrella}`).join('；')
+            + (failedRows.length > 0 ? `（其中 ${failedRows.length} 组有成员未能隐藏：${failedRows.map((a) => a.failed.join('、')).join('；')}）` : '')
+        mergeRecent.push({
+          at: startedAt,
+          manual,
+          applied: applied.map((a) => ({
+            result: a.result, umbrella: a.umbrella, absorbed: a.absorbed,
+            failed: a.failed, reason: a.reason, skills: a.skills,
+          })),
+          gitBefore: gitBefore && gitBefore.sha ? gitBefore.sha : undefined,
+          gitAfter: gitAfter && gitAfter.sha ? gitAfter.sha : undefined,
+        })
+        if (mergeRecent.length > 20) mergeRecent.splice(0, mergeRecent.length - 20)
+        trace('merge-run', { manual, merged: mergedRows.length, summary: mergeMeta.lastSummary })
+        ctx.logger.info && ctx.logger.info(`hermes-loop: merge pass — ${mergeMeta.lastSummary}`)
+        try { await flushUsage() } catch {}
+        return { at: startedAt, pool: pool.length, applied, git: gitAfter && gitAfter.sha }
+      } finally {
+        mergeRunning = false
+        drainNext() // 整理期间排队的复盘在此放行
+      }
+    }
+
+    // 自动跑：每小时醒一次，到点（curatorMergeIntervalHours）才真跑；正确性不依赖定时器
+    ctx.effect(() => {
+      const timer = setInterval(() => { runMergePass(false).catch(() => {}) }, 60 * 60 * 1000)
+      if (typeof timer.unref === 'function') timer.unref()
+      return () => clearInterval(timer)
+    }, 'hermes-loop: merge interval')
 
     const stateFor = (sessionId) => {
       let st = windows.get(sessionId)
@@ -1604,38 +2308,45 @@ module.exports = {
         const transcriptText = renderTranscript(messages, { ...eff, lang })
 
         // 2. catalog + suspects full text（patch 可行性的前提，§4 输入 3）
+        // v0.7：目录来源改为扫盘。ctx.skills.snapshot() 在插件 ctx 里没有作用域，
+        // 只读得到全局层（实测 42 次复盘 catalogSize 恒为 6，全是内置技能），用户库挂在
+        // 预设层永远进不来——而写盘方本来就只认全局库，扫盘与 writer 的视野严格一致。
         const cwd = session.header && typeof session.header.cwd === 'string' ? session.header.cwd : undefined
-        const snapshot = await ctx.skills.snapshot({ cwd, signal: controller.signal })
-        const catalog = (snapshot.skills || [])
-          .filter((s) => s.invocation === undefined || s.invocation.modelInvocable !== false)
-          .map((s) => ({
-            name: s.name,
-            description: typeof s.description === 'string' ? s.description.slice(0, eff.catalogDescriptionMax) : '',
-            resourceBase: s.resourceBase,
-          }))
+        const library = await scanSkillLibrary(globalSkillsDir())
+        const catalog = library
+          .filter((s) => s.modelInvocable)
+          .map((s) => ({ name: s.name, description: s.description.slice(0, eff.catalogDescriptionMax), dir: s.dir }))
         const catalogText = catalog.length > 0
           ? catalog.map((s) => `- ${s.name}: ${s.description}`).join('\n')
           : REVIEW_INPUT_TEXT[lang].emptyCatalog
         const suspects = rankSuspects(catalog, transcriptText).slice(0, eff.suspectsTopN)
         trace('review-inputs', { sessionId, messages: messages.length, catalogSize: catalog.length, suspects: suspects.map((s) => s.name) })
         const suspectBlocks = []
-        const globalRoot = globalSkillsDir() + sep
+        const injectedSkills = new Set()
+        const partialNames = []
         for (const suspect of suspects) {
-          if (!suspect.resourceBase || suspect.resourceBase.kind !== 'directory' || typeof suspect.resourceBase.path !== 'string') continue
-          // writer 只认全局库（applyConclusion 的 globalDir）——项目级技能注入 baseHash
-          // 也必然 patch-missing，白白误导复盘；不注入
-          if (!resolve(suspect.resourceBase.path).startsWith(globalRoot)) continue
-          const file = join(suspect.resourceBase.path, 'SKILL.md')
+          const file = join(suspect.dir, 'SKILL.md')
           let content
           try { content = await fsP.readFile(file, 'utf8') } catch { continue }
           const hash = sha256(content)
-          if (content.length > SUSPECT_BODY_MAX_CHARS) content = content.slice(0, SUSPECT_BODY_MAX_CHARS) + REVIEW_INPUT_TEXT[lang].truncated
+          // 只有完整注入才算"已读"：截断注入（>8K 的技能）只记进审计名单，
+          // patch 这种技能必须先用 skill_open 打开全文，否则守卫拒绝——否则模型能凭
+          // 多半个技能 + 全文 baseHash 通过 CAS，把尾部内容整段写丢（R2 阻断项）。
+          const injectedTruncated = content.length > SUSPECT_BODY_MAX_CHARS
+          if (!injectedTruncated) injectedSkills.add(suspect.name)
+          else partialNames.push(suspect.name) // 只用于审计：这轮没法凭注入 patch 它
+          if (injectedTruncated) content = content.slice(0, SUSPECT_BODY_MAX_CHARS) + REVIEW_INPUT_TEXT[lang].truncated
           // baseDescription 必须取文件全文里的完整值：目录构造时 description 被截断到
           // catalogDescriptionMax，用截断值做 CAS 基准会让长描述技能永远 cas-conflict
-          suspectBlocks.push(`### suspect: ${suspect.name}\nbaseHash: ${hash}\nbaseDescription: ${JSON.stringify(descriptionOf(content) || '')}\n\n${content}`)
+          const readNote = injectedTruncated ? REVIEW_INPUT_TEXT[lang].partialRead : REVIEW_INPUT_TEXT[lang].fullRead
+          suspectBlocks.push(`### suspect: ${suspect.name}\n${readNote}\nbaseHash: ${hash}\nbaseDescription: ${JSON.stringify(descriptionOf(content) || '')}\n\n${content}`)
         }
+        // 截断注入的 suspect 单独记一笔：排障时一眼看出"这轮没法凭注入 patch 它"
+        if (partialNames.length > 0) trace('review-inputs-partial', { sessionId, partial: partialNames })
 
         // 3. zero-tool review agent（进程内、独立会话、不污染会话库）
+        //    v0.7 起白名单里多一个只读打开器：写工具仍然为零，"改之前必须读过"因此可核查。
+        const readSet = new Set()
         const selection = ctx.agentDefaultModel.currentSelection()
         // 不把父 signal 传给 agents.create（issue #7）：创建中途被父 signal abort，
         // dsh 内部会留下一条未接管的 promise 链，unhandledRejection 直接把宿主进程
@@ -1645,7 +2356,15 @@ module.exports = {
           sessionId: 'hermes-loop-review-' + randomUUID(),
           meta: { cwd, agentPreset: 'standard', origin: 'subagent' },
           agentOptions: { provider: eff.provider || selection.provider, model: eff.model || selection.model },
-          setup: (agentCtx) => { agentCtx.tools.restrict({ allow: [] }) },
+          setup: (agentCtx) => {
+            agentCtx.tools.restrict({ allow: [] })
+            // 自作用域注册的工具不受 restrict 影响（宿主契约：own 层注册无条件可见）。
+            // 注册失败只丢打开器，绝不把整轮复盘带崩（降级：仅注入 suspect 片段）。
+            try {
+              const opener = makeSkillOpenerTool({ readSet, root: globalSkillsDir() })
+              if (opener !== undefined) agentCtx.tools.register(opener)
+            } catch (e) { ctx.logger.warn(`hermes-loop: skill opener 注册失败，退回仅注入片段：${e && e.message}`) }
+          },
         })
         const agent = handle.agent
         const onAbort = () => { try { agent.cancel({ kind: 'parent' }) } catch {} }
@@ -1764,7 +2483,31 @@ module.exports = {
           ctx.logger.info(`hermes-loop: review of session ${sessionId} → nothing. ${conclusion.rationale}`)
           return
         }
-        await dispatchConclusion(conclusion, { eff, sessionId, session })
+        // ── 写入守卫（v0.7）──
+        // ① 已吸收的技能名不许再写（否则整理白做、碎片复活）；
+        // ② 改任何技能之前必须在本轮读到过它的全文（打开器读的或被注入的都算）——
+        //    对齐 Hermes 的 read-before-write，只是把守卫从工具搬到了插件代码里。
+        // 拒绝只作用于技能通道：memory 结论照样落盘（两通道独立，§12.4 不连坐）
+        let skillRefused
+        if (conclusion.action === 'create' || conclusion.action === 'patch') {
+          const absorbedInto = absorbedIntoOf(conclusion.skill)
+          if (absorbedInto !== undefined) {
+            skillRefused = { result: 'absorbed', into: absorbedInto }
+            trace('write-refused', { sessionId, skill: conclusion.skill, action: conclusion.action, result: 'absorbed', into: absorbedInto })
+            ctx.logger.info(`hermes-loop: refusing ${conclusion.action} '${conclusion.skill}' — already absorbed into '${absorbedInto}'`)
+            notifySourceSession(session, `技能「${conclusion.skill}」已并入「${absorbedInto}」，本次未写入；回顾时请修补伞形技能`)
+          } else if (conclusion.action === 'patch' && !readSet.has(conclusion.skill) && !injectedSkills.has(conclusion.skill)) {
+            skillRefused = { result: 'unread' }
+            trace('write-refused', { sessionId, skill: conclusion.skill, action: 'patch', result: 'unread' })
+            ctx.logger.info(`hermes-loop: refusing patch of '${conclusion.skill}' — its full text was never read in this review`)
+            notifySourceSession(session, `后台复盘想修补「${conclusion.skill}」但本轮没读过它的全文，按"改前必读"规则未写入`)
+          }
+        }
+        if (skillRefused === undefined) {
+          await dispatchConclusion(conclusion, { eff, sessionId, session })
+        } else if (conclusion.memory !== undefined && conclusion.memory.action !== 'nothing') {
+          await dispatchConclusion({ action: 'nothing', rationale: conclusion.rationale, memory: conclusion.memory }, { eff, sessionId, session })
+        }
       } catch (e) {
         trace('review-error', { sessionId, message: String(e && e.message || e) })
         throw e
@@ -1882,6 +2625,7 @@ module.exports = {
         if (typeof sessionId !== 'string') return
         // 防自反馈：自己的 review 会话 + 一切 subagent 会话都不触发
         if (sessionId.startsWith('hermes-loop-review-')) return
+        if (sessionId.startsWith('hermes-loop-merge-')) return
         if (session.header && session.header.origin === 'subagent') return
 
         if (event.type === 'turn/start') {
@@ -1969,6 +2713,12 @@ module.exports = {
         if (!cooledDown || (!hitTurn && !hitTools && !accelerated)) return
 
         const task = () => runReview({ session, eff })
+        if (mergeRunning) {
+          // 整理 agent 可能跑几分钟：此窗口内的复盘排队，整理结束后统一 drain（避免
+          // "复盘刚补写的片段随即被整理隐藏、正文只留在被隐藏文件里"的丢更新窗口）
+          queued.set(sessionId, task)
+          return
+        }
         if (running === null) {
           // 同步直调（running 立即置位），不隔微任务
           task().catch((e) => ctx.logger.warn(`hermes-loop: review task: ${e && e.message}`))
@@ -2189,6 +2939,24 @@ module.exports = {
         counts: curatorCounts(),
         skills: curatorRows,
       }
+      // 整理通道（v0.7）：配置 + 上次结果 + 最近记录（只读展示，不做审批）
+      const merge = {
+        enabled: eff.curatorMergeEnabled === true,
+        intervalHours: eff.curatorMergeIntervalHours,
+        maxClusters: eff.curatorMergeMaxClusters,
+        maxMembers: eff.curatorMergeMaxMembers,
+        minScore: eff.curatorMergeMinScore,
+        git: eff.curatorGit !== false,
+        running: mergeRunning,
+        lastRunAt: mergeMeta.lastRunAt,
+        runCount: mergeMeta.runCount,
+        lastSummary: mergeMeta.lastSummary,
+        recent: mergeRecent.slice(-10).reverse(),
+        absorbed: [...curatorSkills.entries()]
+          .filter(([, rec]) => typeof rec.absorbedInto === 'string' && rec.absorbedInto !== '')
+          .map(([skill, rec]) => ({ skill, into: rec.absorbedInto, at: rec.absorbedAt }))
+          .sort((a, b) => String(b.at).localeCompare(String(a.at))),
+      }
       // Memory 通道面板数据（§12.5）：双库用量走注入函数的同一读取路径；
       // lastWriteAt/lastOutcome 从 activity 尾部取，不新增持久化状态
       const memory = { stores: {} }
@@ -2250,6 +3018,7 @@ module.exports = {
         written,
         usage: usageStats,
         curator,
+        merge,
         signals: signalStats,
         memory,
       }
@@ -2320,6 +3089,13 @@ module.exports = {
               // Curator（§10.5）：立即巡检，绕过 interval 限制
               if (req.method === 'POST' && apiPath.endsWith('/hermes-loop/api/curator/run')) {
                 const report = await runCuratorPass(true)
+                sendJson(res, 200, { ok: true, report })
+                return
+              }
+              // 整理通道（v0.7）：手动立即整理——不受整理开关与间隔限制，仍受归属/读后写/
+              // 上限与 git 守卫；整理通道不参与 auto/approval/log-only 的 mode 语义（用户要求自动化）
+              if (req.method === 'POST' && apiPath.endsWith('/hermes-loop/api/curator/merge/run')) {
+                const report = await runMergePass(true)
                 sendJson(res, 200, { ok: true, report })
                 return
               }

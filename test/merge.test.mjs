@@ -1,0 +1,740 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, writeFile, mkdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createRequire } from 'node:module'
+
+// v0.7 整理通道：扫盘目录 / 相似度线索 / 结论解析 / 合并落盘 / git 版本 / 写入守卫。
+// 与 loop.test.mjs 同款：DSH_HOME 指向临时目录，避免污染真实库。
+process.env.DSH_HOME = await mkdtemp(join(tmpdir(), 'hermes-loop-merge-tests-'))
+
+const require = createRequire(import.meta.url)
+const plugin = require('../src/index.js')
+const {
+  scanSkillLibrary, charBigrams, jaccardSets, overlapSets, candidatePairs,
+  parseMergeConclusion, applyMerge, sha256, setModelInvocation, ensureSkillsRepo, commitSkills,
+  MERGE_PROMPT_TEXT,
+} = plugin.__internals
+
+const writeSkill = async (root, name, { description = `${name} 的说明`, body = 'body', extra, hidden } = {}) => {
+  const dir = join(root, name)
+  await mkdir(dir, { recursive: true })
+  const fm = [`name: ${JSON.stringify(name)}`, `description: ${JSON.stringify(description)}`]
+  if (hidden) fm.push('disable-model-invocation: true')
+  await writeFile(join(dir, 'SKILL.md'), `---\n${fm.join('\n')}\n---\n\n${body}\n`)
+  if (extra) await mkdir(join(dir, extra), { recursive: true })
+  return dir
+}
+
+const tempRoot = () => mkdtemp(join(tmpdir(), 'hermes-loop-skills-'))
+
+// ── 扫盘 ─────────────────────────────────────────────────────────────────
+
+test('scanSkillLibrary: 只收 SKILL.md 目录，跳过点目录与无 SKILL.md 的目录', async () => {
+  const root = await tempRoot()
+  try {
+    await writeSkill(root, 'alpha', { description: 'A 说明' })
+    await writeSkill(root, 'beta', { description: 'B 说明', hidden: true })
+    await mkdir(join(root, '.git'), { recursive: true })
+    await mkdir(join(root, 'no-skill-md'), { recursive: true })
+    const lib = await scanSkillLibrary(root)
+    assert.deepEqual(lib.map((s) => s.name).sort(), ['alpha', 'beta'])
+    const beta = lib.find((s) => s.name === 'beta')
+    assert.equal(beta.modelInvocable, false)
+    assert.equal(beta.description, 'B 说明')
+    assert.equal(lib.find((s) => s.name === 'alpha').modelInvocable, true)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('scanSkillLibrary: 目录不存在时返回空数组（不抛）', async () => {
+  assert.deepEqual(await scanSkillLibrary(join(tmpdir(), 'no-such-skills-root-xyz')), [])
+})
+
+test('scanSkillLibrary: 带子目录的技能标记 hasSupportFiles（整理时跳过）', async () => {
+  const root = await tempRoot()
+  try {
+    await writeSkill(root, 'plain')
+    await writeSkill(root, 'packaged', { extra: 'references' })
+    const lib = await scanSkillLibrary(root)
+    assert.equal(lib.find((s) => s.name === 'plain').hasSupportFiles, false)
+    assert.equal(lib.find((s) => s.name === 'packaged').hasSupportFiles, true)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+// ── 相似度线索 ───────────────────────────────────────────────────────────
+
+test('charBigrams/jaccard/overlap：基本语义', () => {
+  // 标点与空白被剥掉后再切二元组：'ab cd' → 'abcd' → ab/bc/cd
+  assert.deepEqual([...charBigrams('ab cd')].sort(), ['ab', 'bc', 'cd'])
+  assert.equal(jaccardSets(new Set(['a', 'b']), new Set(['a', 'b'])), 1)
+  assert.equal(jaccardSets(new Set(), new Set(['a'])), 0)
+  assert.equal(overlapSets(new Set(['a', 'b', 'c']), new Set(['a', 'b'])), 1) // 交集 ÷ 较短一方
+})
+
+test('candidatePairs: 同类名字优先、按分数降序、受 max 限制', () => {
+  const entries = [
+    { name: 'DSH插件开发', description: '写 DSH 插件时用：注入、工具注册、热装载' },
+    { name: 'DSH插件装前审查', description: '安装第三方 DSH 插件之前做体检' },
+    { name: 'DSH插件运行时命令守卫', description: '给 DSH 命令执行环境加安全守卫' },
+    { name: '磁盘持续繁忙诊断', description: '排查磁盘灯常亮、读写繁忙' },
+  ]
+  const pairs = candidatePairs(entries, { floor: 0.2, max: 2 })
+  assert.equal(pairs.length, 2)
+  assert.ok(pairs[0].score >= pairs[1].score)
+  const names = pairs.map((p) => `${p.a}|${p.b}`).join(',')
+  assert.match(names, /DSH插件/)
+  // 磁盘诊断不该和插件类凑成对
+  assert.ok(!pairs.some((p) => p.a === '磁盘持续繁忙诊断' || p.b === '磁盘持续繁忙诊断'))
+})
+
+test('candidatePairs: floor 之下不产出，max 截断', () => {
+  const entries = [{ name: 'aaa', description: 'x' }, { name: 'bbb', description: 'y' }]
+  assert.deepEqual(candidatePairs(entries, { floor: 0.99 }), [])
+  assert.equal(candidatePairs([
+    { name: 'DSH插件开发', description: '甲' },
+    { name: 'DSH插件审查', description: '乙' },
+    { name: 'DSH插件维护', description: '丙' },
+  ], { floor: 0, max: 1 }).length, 1)
+})
+
+// ── 结论解析 ─────────────────────────────────────────────────────────────
+
+const planJson = (plans) => '```json\n' + JSON.stringify({ action: 'merge', plans }) + '\n```'
+const plan = (over = {}) => ({
+  umbrella: 'DSH插件开发',
+  baseHash: 'h1',
+  absorb: ['DSH插件装前审查'],
+  description: '合并后的伞形描述',
+  body: '合并后的正文',
+  rationale: '同属插件开发类',
+  ...over,
+})
+
+test('parseMergeConclusion: 合法计划照常解析，plans 受 maxPlans 截断', () => {
+  const text = planJson([plan(), plan({ umbrella: 'DSH插件运行时命令守卫', absorb: ['Shell守卫行为测试'] })])
+  const one = parseMergeConclusion(text, { maxPlans: 1, maxMembers: 4 })
+  assert.equal(one.action, 'merge')
+  assert.equal(one.plans.length, 1)
+  assert.equal(one.plans[0].umbrella, 'DSH插件开发')
+  assert.deepEqual(one.plans[0].absorb, ['DSH插件装前审查'])
+  assert.equal(parseMergeConclusion(text, { maxPlans: 5 }).plans.length, 2)
+})
+
+test('parseMergeConclusion: 畸形计划被丢弃；全部畸形则整体 undefined', () => {
+  const bad = [
+    plan({ umbrella: '带 空格' }),           // 名字非法
+    plan({ absorb: [] }),                    // 没有吸收对象
+    plan({ absorb: ['DSH插件开发'] }),        // 吸收对象等于伞形
+    plan({ absorb: ['a', 'b', 'c', 'd', 'e'] }), // 超过 maxMembers
+    plan({ body: '' }),                      // 正文空
+    plan({ description: '   ' }),            // 描述空
+  ]
+  assert.equal(parseMergeConclusion(planJson(bad), { maxPlans: 9, maxMembers: 4 }), undefined)
+  const mixed = parseMergeConclusion(planJson([bad[0], plan()]), { maxPlans: 9 })
+  assert.equal(mixed.plans.length, 1)
+})
+
+test('parseMergeConclusion: nothing 与未知 action', () => {
+  const nothing = parseMergeConclusion('```json\n{"action":"nothing","rationale":"都是独立大类"}\n```')
+  assert.deepEqual(nothing, { action: 'nothing', rationale: '都是独立大类' })
+  assert.equal(parseMergeConclusion('```json\n{"action":"delete"}\n```'), undefined)
+  assert.equal(parseMergeConclusion('不是 JSON'), undefined)
+})
+
+test('parseMergeConclusion: description 超长被截断（不丢整条计划）', () => {
+  const long = 'x'.repeat(900)
+  const out = parseMergeConclusion(planJson([plan({ description: long })]), { maxPlans: 1 })
+  assert.equal(out.plans[0].description.length, 500)
+})
+
+// ── 合并落盘 ─────────────────────────────────────────────────────────────
+
+test('applyMerge: 写伞形、隐藏被吸收者、保留未知 frontmatter 键', async () => {
+  const root = await tempRoot()
+  try {
+    const umbrellaDir = await writeSkill(root, 'umbrella', { description: '老描述', body: '老正文' })
+    await writeFile(join(umbrellaDir, 'SKILL.md'),
+      '---\nname: "umbrella"\ndescription: "老描述"\nuser-invocable: true\n---\n\n老正文\n')
+    await writeSkill(root, 'sibling-a', { body: 'A 正文' })
+    await writeSkill(root, 'sibling-b', { body: 'B 正文' })
+    const baseHash = sha256(await readFile(join(umbrellaDir, 'SKILL.md'), 'utf8'))
+    const out = await applyMerge({
+      umbrella: 'umbrella', absorb: ['sibling-a', 'sibling-b'], description: '新描述', body: '新正文', baseHash,
+    }, { globalDir: root })
+    assert.equal(out.result, 'merged')
+    assert.deepEqual(out.absorbed.sort(), ['sibling-a', 'sibling-b'])
+    const merged = await readFile(join(umbrellaDir, 'SKILL.md'), 'utf8')
+    assert.match(merged, /新正文/)
+    assert.match(merged, /新描述/)
+    assert.match(merged, /user-invocable: true/) // 治理键原样保留
+    for (const name of ['sibling-a', 'sibling-b']) {
+      const raw = await readFile(join(root, name, 'SKILL.md'), 'utf8')
+      assert.match(raw, /disable-model-invocation: true/)
+      assert.match(raw, /正文/) // 文件仍在、内容未删
+    }
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('applyMerge: baseHash 对不上 → cas-conflict；伞形不存在 → umbrella-missing', async () => {
+  const root = await tempRoot()
+  try {
+    await writeSkill(root, 'umbrella', { body: '老正文' })
+    await writeSkill(root, 'sibling', { body: 'S 正文' })
+    const stale = await applyMerge({
+      umbrella: 'umbrella', absorb: ['sibling'], description: 'd', body: 'b', baseHash: 'deadbeef',
+    }, { globalDir: root })
+    assert.equal(stale.result, 'cas-conflict')
+    // 被吸收者不该被隐藏（守卫失败时零副作用）
+    assert.doesNotMatch(await readFile(join(root, 'sibling', 'SKILL.md'), 'utf8'), /disable-model-invocation/)
+    const missing = await applyMerge({
+      umbrella: 'ghost', absorb: ['sibling'], description: 'd', body: 'b', baseHash: 'x',
+    }, { globalDir: root })
+    assert.equal(missing.result, 'umbrella-missing')
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('applyMerge: 被吸收者文件已丢失 → 记进 missing，其余照常', async () => {
+  const root = await tempRoot()
+  try {
+    const dir = await writeSkill(root, 'umbrella', { body: '老正文' })
+    await writeSkill(root, 'sibling', { body: 'S 正文' })
+    const baseHash = sha256(await readFile(join(dir, 'SKILL.md'), 'utf8'))
+    const out = await applyMerge({
+      umbrella: 'umbrella', absorb: ['sibling', 'ghost'], description: 'd', body: 'b', baseHash,
+    }, { globalDir: root })
+    assert.equal(out.result, 'merged')
+    assert.deepEqual(out.absorbed, ['sibling'])
+    assert.deepEqual(out.missing, ['ghost'])
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+// ── git 版本 ─────────────────────────────────────────────────────────────
+
+test('ensureSkillsRepo + commitSkills: 初始化、按需提交、无改动不提交', async () => {
+  const root = await tempRoot()
+  try {
+    await writeSkill(root, 'alpha', { body: '一' })
+    const repo = await ensureSkillsRepo(root)
+    assert.equal(repo.ok, true)
+    const first = await commitSkills(root, 'hermes-loop: 首次')
+    assert.equal(first.committed, true)
+    assert.match(first.sha, /^[0-9a-f]{7,}$/)
+    const again = await commitSkills(root, 'hermes-loop: 无改动')
+    assert.equal(again.committed, false)
+    await writeFile(join(root, 'alpha', 'SKILL.md'), '---\nname: "alpha"\ndescription: "改"\n---\n\n新正文\n')
+    const second = await commitSkills(root, 'hermes-loop: 改一处')
+    assert.equal(second.committed, true)
+    assert.notEqual(second.sha, first.sha)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+// ── 整理 prompt ──────────────────────────────────────────────────────────
+
+test('mergePrompt: 中英两版都带硬规矩与输出协议，且组数上限写进提示', () => {
+  const zh = MERGE_PROMPT_TEXT.zh(3).join('\n')
+  assert.match(zh, /不许删除/)
+  assert.match(zh, /skill_open/)
+  assert.match(zh, /"plans"/)
+  assert.match(zh, /3 组/)
+  const en = MERGE_PROMPT_TEXT.en(2).join('\n')
+  assert.match(en, /Never delete/)
+  assert.match(en, /"plans"/)
+  assert.match(en, /2 group/)
+})
+
+
+// ── e2e：目录可见性 / 写入守卫 / 整理路由 ────────────────────────────────
+
+function fakeAgent(finalText) {
+  const prompts = []
+  const agent = {
+    session: {
+      seq: 0,
+      events: [{ seq: 1, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: finalText }] } } }],
+    },
+    followup(message) { prompts.push(message) },
+    whenIdle: async () => {},
+    cancel() {},
+    prompts,
+  }
+  return agent
+}
+
+function setupPlugin(config, services) {
+  const handlers = []
+  const routes = []
+  const infos = []
+  const warns = []
+  const notices = []
+  const ctx = {
+    logger: { info: (m) => infos.push(String(m)), warn: (m) => warns.push(String(m)) },
+    connection: { requestRejection: () => undefined },
+    on: (name, fn) => { handlers.push(fn); return () => {} },
+    effect: (fn) => { const d = fn(); return () => { try { if (typeof d === 'function') d() } catch {} } },
+    skills: { snapshot: async () => ({ skills: [], complete: true }) },
+    settings: undefined,
+    ...services,
+  }
+  ctx.inject = (deps, cb) => { if (deps.includes('webServer')) cb({ webServer: { register: (route) => routes.push(route) } }) }
+  plugin.apply(ctx, config)
+  return {
+    fire: (session, event) => { for (const h of handlers) h(session, event) },
+    infos, warns, routes, notices,
+  }
+}
+
+const completedTurn = { type: 'turn/end', data: { reason: { kind: 'completed' } } }
+
+function fakeRes() {
+  const res = { statusCode: null, body: null }
+  res.writeHead = (status) => { res.statusCode = status }
+  res.end = (b) => { res.body = b }
+  return res
+}
+
+function postReq(url) {
+  const req = new (require('node:events').EventEmitter)()
+  req.method = 'POST'
+  req.url = url
+  return req
+}
+
+/** 每个用例独占一个 DSH_HOME，用例结束恢复。 */
+async function withHome(fn) {
+  const home = await mkdtemp(join(tmpdir(), 'hermes-loop-merge-e2e-'))
+  const oldHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try { return await fn(home) } finally {
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldHome
+    await rm(home, { recursive: true, force: true })
+  }
+}
+
+const seedUsage = async (home, skills) => {
+  await mkdir(join(home, 'hermes-loop'), { recursive: true })
+  await writeFile(join(home, 'hermes-loop', 'usage.json'), JSON.stringify({
+    usage: {},
+    catalog: {},
+    curator: { runCount: 0, skills },
+    merge: {},
+  }, null, 2))
+}
+
+test('回归：复盘目录改为扫盘后，用户库里的技能都进清单（不再是 6 个内置）', async () => {
+  await withHome(async (home) => {
+    for (const name of ['DSH插件开发', '远程文件编辑', '磁盘持续繁忙诊断']) {
+      await writeSkill(join(home, 'skills'), name, { description: `${name} 的用途` })
+    }
+    const services = {
+      agents: {
+        create: async (opts) => {
+          const agent = fakeAgent('```json\n{"action":"nothing"}\n```')
+          const followup = agent.followup
+          agent.followup = (m) => { services.lastPrompt = JSON.stringify(m); followup(m) }
+          void opts
+          return { agent, dispose: async () => {} }
+        },
+      },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+    }
+    const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, services)
+    const session = { id: 'sess-catalog', header: { cwd: home }, deriveMessages: () => [{ role: 'user', content: '随便问一句' }] }
+    t.fire(session, completedTurn)
+    await new Promise((r) => setTimeout(r, 100))
+    const ledger = (await readFile(join(home, 'hermes-loop', 'activity.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l))
+    const inputs = ledger.find((e) => e.event === 'review-inputs')
+    assert.equal(inputs.catalogSize, 3, '目录应包含用户库全部技能（旧实现恒为 6 个内置）')
+    // 提示里必须真的带上这三个技能名（此前这条断言写在 lastPrompt 未赋值时恒真）
+    assert.ok(services.lastPrompt !== undefined, '复盘提示应当被记录下来')
+    for (const name of ['DSH插件开发', '远程文件编辑', '磁盘持续繁忙诊断']) {
+      assert.ok(services.lastPrompt.includes(name), `提示里应包含技能名 ${name}`)
+    }
+  })
+})
+
+test('写入守卫：本轮没读过的技能不许 patch，文件保持原样', async () => {
+  await withHome(async (home) => {
+    const dir = await writeSkill(join(home, 'skills'), '未读技能', { description: 'd', body: '原始正文' })
+    const original = await readFile(join(dir, 'SKILL.md'), 'utf8')
+    const services = {
+      agents: {
+        create: async () => ({
+          agent: fakeAgent('```json\n' + JSON.stringify({
+            action: 'patch', skill: '未读技能', body: '被改的正文', baseHash: sha256(original), baseDescription: 'd',
+          }) + '\n```'),
+          dispose: async () => {},
+        }),
+      },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+    }
+    const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto' }, services)
+    const session = { id: 'sess-unread', header: { cwd: home }, deriveMessages: () => [{ role: 'user', content: '无关内容 zzz' }] }
+    t.fire(session, completedTurn)
+    await new Promise((r) => setTimeout(r, 120))
+    assert.equal(await readFile(join(dir, 'SKILL.md'), 'utf8'), original, '没读过就不许改')
+    assert.ok(t.infos.some((m) => m.includes('never read')), t.infos.join('|'))
+  })
+})
+
+test('写入守卫：已并入伞形的名字不许再新建或修补', async () => {
+  await withHome(async (home) => {
+    await writeSkill(join(home, 'skills'), '伞形技能', { description: 'd', body: '伞形正文' })
+    // 对照表在启动前就写好（真实场景：整理通道上一轮写进 usage.json，重启后照旧生效）
+    await seedUsage(home, {
+      '伞形技能': { createdAt: new Date().toISOString(), state: 'active' },
+      '旧碎片': { createdAt: new Date().toISOString(), state: 'archived', absorbedInto: '伞形技能' },
+    })
+    const services = {
+      agents: {
+        create: async () => ({
+          agent: fakeAgent('```json\n' + JSON.stringify({
+            action: 'create', skill: '旧碎片', description: 'd2', body: 'b2',
+          }) + '\n```'),
+          dispose: async () => {},
+        }),
+      },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+    }
+    const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto' }, services)
+    const session = { id: 'sess-absorbed', header: { cwd: home }, deriveMessages: () => [{ role: 'user', content: '随便' }] }
+    t.fire(session, completedTurn)
+    await new Promise((r) => setTimeout(r, 120))
+    let exists = true
+    try { await readFile(join(home, 'skills', '旧碎片', 'SKILL.md'), 'utf8') } catch { exists = false }
+    assert.equal(exists, false, '已并入的名字不许复活')
+    assert.ok(t.infos.some((m) => m.includes('already absorbed')), t.infos.join('|'))
+  })
+})
+
+test('e2e：POST /curator/merge/run 归并同类技能、隐藏被吸收者、记对照表并留 git 提交', async () => {
+  await withHome(async (home) => {
+    const root = join(home, 'skills')
+    const umbrellaDir = await writeSkill(root, 'DSH插件开发', { description: '写 DSH 插件的流程', body: '老正文：插件开发步骤' })
+    await writeSkill(root, 'DSH插件装前审查', { description: '安装第三方 DSH 插件前体检', body: '体检清单正文' })
+    await writeSkill(root, '磁盘持续繁忙诊断', { description: '排查磁盘繁忙', body: '磁盘正文' })
+    const baseHash = sha256(await readFile(join(umbrellaDir, 'SKILL.md'), 'utf8'))
+    await seedUsage(home, {
+      'DSH插件开发': { createdAt: new Date().toISOString(), state: 'active' },
+      'DSH插件装前审查': { createdAt: new Date().toISOString(), state: 'active' },
+      '磁盘持续繁忙诊断': { createdAt: new Date().toISOString(), state: 'active' },
+    })
+    const plan = {
+      action: 'merge',
+      plans: [{
+        umbrella: 'DSH插件开发',
+        baseHash,
+        absorb: ['DSH插件装前审查'],
+        description: 'DSH 插件开发与装前审查（含体检清单）',
+        body: '合并正文：开发步骤 + 体检清单分节',
+        rationale: '同属 DSH 插件类工作',
+      }],
+    }
+    const services = {
+      agents: { create: async () => ({ agent: fakeAgent('```json\n' + JSON.stringify(plan) + '\n```'), dispose: async () => {} }) },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+    }
+    const t = setupPlugin({ curatorMergeEnabled: true, curatorMergeMaxClusters: 2 }, services)
+    await new Promise((r) => setTimeout(r, 30))
+    const res = fakeRes()
+    await t.routes[0].handler(postReq('/hermes-loop/api/curator/merge/run'), res)
+    const body = JSON.parse(res.body)
+    assert.equal(res.statusCode, 200)
+    assert.equal(body.report.applied[0].result, 'merged')
+    assert.deepEqual(body.report.applied[0].absorbed, ['DSH插件装前审查'])
+    // 伞形被重写
+    assert.match(await readFile(join(umbrellaDir, 'SKILL.md'), 'utf8'), /合并正文/)
+    // 被吸收者被隐藏、文件保留
+    const absorbedRaw = await readFile(join(root, 'DSH插件装前审查', 'SKILL.md'), 'utf8')
+    assert.match(absorbedRaw, /disable-model-invocation: true/)
+    assert.match(absorbedRaw, /体检清单正文/)
+    // 对照表落到 usage.json
+    const usage = JSON.parse(await readFile(join(home, 'hermes-loop', 'usage.json'), 'utf8'))
+    assert.equal(usage.curator.skills['DSH插件装前审查'].absorbedInto, 'DSH插件开发')
+    assert.equal(usage.curator.skills['DSH插件装前审查'].state, 'archived')
+    // 无关技能没被动过
+    assert.doesNotMatch(await readFile(join(root, '磁盘持续繁忙诊断', 'SKILL.md'), 'utf8'), /disable-model-invocation/)
+    // git 留了提交（整理前 + 整理后）
+    const log = await commitSkills(root, 'noop').then(() => readFile(join(root, '.git', 'logs', 'HEAD'), 'utf8'))
+    assert.match(log, /hermes-loop: 整理前快照/)
+    assert.match(log, /DSH插件装前审查 并进 DSH插件开发/)
+  })
+})
+
+test('e2e：整理结论里伞形不属于纳管集 → 拒绝（只动本插件自建的技能）', async () => {
+  await withHome(async (home) => {
+    const root = join(home, 'skills')
+    await writeSkill(root, '手写技能', { description: '我手写的', body: '手写正文' })
+    await writeSkill(root, '碎片甲', { description: '碎片甲的正文', body: '碎片甲正文' })
+    await writeSkill(root, '碎片乙', { description: '碎片乙的正文', body: '碎片乙正文' })
+    await seedUsage(home, {
+      碎片甲: { createdAt: new Date().toISOString(), state: 'active' },
+      碎片乙: { createdAt: new Date().toISOString(), state: 'active' },
+    })
+    const plan = {
+      action: 'merge',
+      plans: [{ umbrella: '手写技能', baseHash: 'x', absorb: ['碎片甲'], description: 'd', body: 'b', rationale: 'r' }],
+    }
+    const services = {
+      agents: { create: async () => ({ agent: fakeAgent('```json\n' + JSON.stringify(plan) + '\n```'), dispose: async () => {} }) },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+    }
+    const t = setupPlugin({ curatorMergeEnabled: true }, services)
+    await new Promise((r) => setTimeout(r, 30))
+    const res = fakeRes()
+    await t.routes[0].handler(postReq('/hermes-loop/api/curator/merge/run'), res)
+    const body = JSON.parse(res.body)
+    assert.equal(body.report.applied[0].result, 'refused')
+    assert.equal(body.report.applied[0].reason, 'umbrella-not-consolidatable')
+    assert.doesNotMatch(await readFile(join(root, '手写技能', 'SKILL.md'), 'utf8'), /合并正文/)
+    assert.doesNotMatch(await readFile(join(root, '碎片甲', 'SKILL.md'), 'utf8'), /disable-model-invocation/)
+  })
+})
+
+
+// ── 评审 R1 的回归用例（阻断项与主要项）────────────────────────────────
+
+test('打开器：超长正文截断返回时不得登记为已读（B1 回归）', async () => {
+  const { makeSkillOpenerTool } = plugin.__internals
+  const root = await tempRoot()
+  try {
+    await writeSkill(root, 'big', { body: 'x'.repeat(70 * 1024) })
+    await writeSkill(root, 'small', { body: '小正文' })
+    const readSet = new Set()
+    const tool = makeSkillOpenerTool({ readSet, root })
+    if (tool === undefined) return // 宿主 dsh-tools 不可用：打开器整体缺席，跳过
+    const bigOut = await tool.execute({ name: 'big' })
+    assert.match(String(bigOut), /read: partial/)
+    assert.equal(readSet.has('big'), false, '截断的读取不算读到全文')
+    const smallOut = await tool.execute({ name: 'small' })
+    assert.match(String(smallOut), /read: full/)
+    assert.equal(readSet.has('small'), true)
+    await assert.rejects(() => tool.execute({ name: '../etc' }))
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('整理：正文超过送达上限的技能不进可整理池（B1 回归）', async () => {
+  await withHome(async (home) => {
+    const root = join(home, 'skills')
+    // 两个 13K 正文的同类技能：超过 12K 送达上限 → 一个都不该进池
+    await writeSkill(root, 'DSH插件开发', { description: '插件开发', body: '甲'.repeat(13 * 1024) })
+    await writeSkill(root, 'DSH插件审查', { description: '插件审查', body: '乙'.repeat(13 * 1024) })
+    await seedUsage(home, {
+      'DSH插件开发': { createdAt: new Date().toISOString(), state: 'active' },
+      'DSH插件审查': { createdAt: new Date().toISOString(), state: 'active' },
+    })
+    let created = 0
+    const services = {
+      agents: { create: async () => { created += 1; return { agent: fakeAgent('{"action":"nothing"}'), dispose: async () => {} } } },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+    }
+    const t = setupPlugin({ curatorMergeEnabled: true }, services)
+    await new Promise((r) => setTimeout(r, 30))
+    const res = fakeRes()
+    await t.routes[0].handler(postReq('/hermes-loop/api/curator/merge/run'), res)
+    const body = JSON.parse(res.body)
+    assert.equal(body.report.pool, 0, '超长正文不该进池（否则会以"读过"名义被合并）')
+    assert.equal(created, 0, '池里不够两个就不该浪费一次模型调用')
+  })
+})
+
+test('整理：已并入的技能不能被当作伞形（M2 回归）', async () => {
+  await withHome(async (home) => {
+    const root = join(home, 'skills')
+    const absorbedDir = await writeSkill(root, '已并入者', { description: 'ds', body: '旧正文' })
+    await writeSkill(root, '甲技能', { description: '甲说明', body: '甲正文' })
+    await writeSkill(root, '乙技能', { description: '乙说明', body: '乙正文' })
+    await seedUsage(home, {
+      已并入者: { createdAt: new Date().toISOString(), state: 'archived', absorbedInto: '别的伞形' },
+      甲技能: { createdAt: new Date().toISOString(), state: 'active' },
+      乙技能: { createdAt: new Date().toISOString(), state: 'active' },
+    })
+    const plan = {
+      action: 'merge',
+      plans: [{ umbrella: '已并入者', baseHash: sha256(await readFile(join(absorbedDir, 'SKILL.md'), 'utf8')), absorb: ['甲技能'], description: 'd', body: 'b', rationale: 'r' }],
+    }
+    const services = {
+      agents: { create: async () => ({ agent: fakeAgent('```json\n' + JSON.stringify(plan) + '\n```'), dispose: async () => {} }) },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+    }
+    const t = setupPlugin({ curatorMergeEnabled: true }, services)
+    await new Promise((r) => setTimeout(r, 30))
+    const res = fakeRes()
+    await t.routes[0].handler(postReq('/hermes-loop/api/curator/merge/run'), res)
+    const body = JSON.parse(res.body)
+    assert.equal(body.report.applied[0].result, 'refused')
+    assert.equal(body.report.applied[0].reason, 'umbrella-not-consolidatable')
+    assert.doesNotMatch(await readFile(join(absorbedDir, 'SKILL.md'), 'utf8'), /^b$/m)
+  })
+})
+
+test('git：技能目录落在别的仓库里时建嵌套仓库，提交范围不出技能目录（M3 回归）', async () => {
+  const outer = await tempRoot()
+  const { execFileSync } = require('node:child_process')
+  try {
+    execFileSync('git', ['-C', outer, 'init', '-q'])
+    execFileSync('git', ['-C', outer, 'config', 'user.name', 't'])
+    execFileSync('git', ['-C', outer, 'config', 'user.email', 't@t'])
+    await writeFile(join(outer, 'secret.txt'), 'outer secret\n')
+    execFileSync('git', ['-C', outer, 'add', '-A'])
+    execFileSync('git', ['-C', outer, 'commit', '-qm', 'init'])
+    const skills = join(outer, 'skills')
+    await writeSkill(skills, 'alpha', { body: '一' })
+    const repo = await ensureSkillsRepo(skills)
+    assert.equal(repo.ok, true)
+    assert.equal(repo.initialized, true, '外仓库内应新建嵌套仓库，而不是复用外层')
+    const commit = await commitSkills(skills, 'hermes-loop: 测试')
+    assert.equal(commit.committed, true)
+    // 外层仓库：只应看到嵌套仓库目录本身是未跟踪项，绝不出现被暂存/提交的文件
+    const outerStatus = execFileSync('git', ['-C', outer, 'status', '--porcelain'], { encoding: 'utf8' })
+    assert.equal(outerStatus.trim(), '?? skills/', `外层仓库被动到了：${outerStatus}`)
+    const outerFiles = execFileSync('git', ['-C', outer, 'ls-files'], { encoding: 'utf8' })
+    assert.equal(outerFiles.split('\n').filter(Boolean).includes('skills/alpha/SKILL.md'), false)
+    const nestedFiles = execFileSync('git', ['-C', skills, 'ls-files'], { encoding: 'utf8' })
+    assert.match(nestedFiles, /alpha\/SKILL\.md/)
+    assert.doesNotMatch(nestedFiles, /secret\.txt/)
+  } finally { await rm(outer, { recursive: true, force: true }) }
+})
+
+
+test('写入守卫：注入被截断（>8K）的 suspect 不许凭全文哈希 patch（R2 阻断回归）', async () => {
+  await withHome(async (home) => {
+    const body = '正文'.repeat(5000) // 10000 字符，大于注入上限 8192
+    const dir = await writeSkill(join(home, 'skills'), '长文技能', { description: '长文技能说明', body })
+    const original = await readFile(join(dir, 'SKILL.md'), 'utf8')
+    assert.ok(original.length > 8192, '用例前提：正文超过注入上限')
+    const services = {
+      agents: {
+        create: async () => ({
+          agent: fakeAgent('```json\n' + JSON.stringify({
+            action: 'patch', skill: '长文技能', body: '只剩一点的正文', baseHash: sha256(original), baseDescription: '长文技能说明',
+          }) + '\n```'),
+          dispose: async () => {},
+        }),
+      },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+    }
+    const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto' }, services)
+    // 转写里出现技能名 → 它会被选为 suspect，但注入只有前 8K
+    const session = { id: 'sess-long', header: { cwd: home }, deriveMessages: () => [{ role: 'user', content: '继续完善 长文技能 吧' }] }
+    t.fire(session, completedTurn)
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(await readFile(join(dir, 'SKILL.md'), 'utf8'), original, '截断注入不算读到全文，不许改写')
+    assert.ok(t.infos.some((m) => m.includes('never read')), t.infos.join('|'))
+  })
+})
+
+test('整理：同一轮两条 plan 里，已被用作伞形的技能不能再被吸收（R2 小项回归·真实缺陷形态）', async () => {
+  await withHome(async (home) => {
+    const root = join(home, 'skills')
+    const aDir = await writeSkill(root, '甲伞形', { description: '甲说明 插件开发', body: '甲正文' })
+    const bDir = await writeSkill(root, '乙技能', { description: '乙说明 插件开发', body: '乙正文' })
+    await writeSkill(root, '丙技能', { description: '丙说明 插件开发', body: '丙正文' })
+    await seedUsage(home, {
+      甲伞形: { createdAt: new Date().toISOString(), state: 'active' },
+      乙技能: { createdAt: new Date().toISOString(), state: 'active' },
+      丙技能: { createdAt: new Date().toISOString(), state: 'active' },
+    })
+    const aHash = sha256(await readFile(join(aDir, 'SKILL.md'), 'utf8'))
+    const cHash = sha256(await readFile(join(root, '丙技能', 'SKILL.md'), 'utf8'))
+    // 真实缺陷形态：plan1 把乙并进甲；plan2 再把甲并进丙。若不放行集合，甲会被隐藏，
+    // 而丙的正文是模型按合并前的甲写的——乙的内容随甲一起从模型视野消失。
+    const plan = {
+      action: 'merge',
+      plans: [
+        { umbrella: '甲伞形', baseHash: aHash, absorb: ['乙技能'], description: 'd1', body: '甲被合并后的正文', rationale: 'r1' },
+        { umbrella: '丙技能', baseHash: cHash, absorb: ['甲伞形'], description: 'd2', body: '丙的正文', rationale: 'r2' },
+      ],
+    }
+    const services = {
+      agents: { create: async () => ({ agent: fakeAgent('```json\n' + JSON.stringify(plan) + '\n```'), dispose: async () => {} }) },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+    }
+    const t = setupPlugin({ curatorMergeEnabled: true, curatorMergeMaxClusters: 2 }, services)
+    await new Promise((r) => setTimeout(r, 30))
+    const res = fakeRes()
+    await t.routes[0].handler(postReq('/hermes-loop/api/curator/merge/run'), res)
+    const applied = JSON.parse(res.body).report.applied
+    assert.equal(applied[0].result, 'merged')
+    assert.equal(applied[1].result, 'refused')
+    assert.equal(applied[1].reason, 'nothing-consolidatable-to-absorb')
+    // 甲（本轮伞形）必须仍然可见：被隐藏就等于乙的内容从模型视野消失
+    const aRaw = await readFile(join(aDir, 'SKILL.md'), 'utf8')
+    assert.match(aRaw, /甲被合并后的正文/)
+    assert.doesNotMatch(aRaw, /disable-model-invocation/)
+    // 乙被正常隐藏（plan1 生效）
+    assert.match(await readFile(join(bDir, 'SKILL.md'), 'utf8'), /disable-model-invocation/)
+  })
+})
+
+test('整理：文件已被隐藏（disable-model-invocation）的技能不能当伞形', async () => {
+  await withHome(async (home) => {
+    const root = join(home, 'skills')
+    const hiddenDir = await writeSkill(root, '隐藏技能', { description: '隐藏说明', body: '隐藏正文', hidden: true })
+    await writeSkill(root, '丁技能', { description: '丁说明', body: '丁正文' })
+    await writeSkill(root, '戊技能', { description: '戊说明', body: '戊正文' })
+    await seedUsage(home, {
+      隐藏技能: { createdAt: new Date().toISOString(), state: 'active' }, // 记录是 active，但文件已隐藏
+      丁技能: { createdAt: new Date().toISOString(), state: 'active' },
+      戊技能: { createdAt: new Date().toISOString(), state: 'active' },
+    })
+    const plan = {
+      action: 'merge',
+      plans: [{ umbrella: '隐藏技能', baseHash: sha256(await readFile(join(hiddenDir, 'SKILL.md'), 'utf8')), absorb: ['丁技能'], description: 'd', body: 'b', rationale: 'r' }],
+    }
+    const services = {
+      agents: { create: async () => ({ agent: fakeAgent('```json\n' + JSON.stringify(plan) + '\n```'), dispose: async () => {} }) },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+    }
+    const t = setupPlugin({ curatorMergeEnabled: true }, services)
+    await new Promise((r) => setTimeout(r, 30))
+    const res = fakeRes()
+    await t.routes[0].handler(postReq('/hermes-loop/api/curator/merge/run'), res)
+    const applied = JSON.parse(res.body).report.applied
+    assert.equal(applied[0].result, 'refused')
+    assert.equal(applied[0].reason, 'umbrella-not-consolidatable')
+  })
+})
+
+
+test('审计：review-inputs-partial 只记真正被截断注入的 suspect（R4 nit 回归）', async () => {
+  await withHome(async (home) => {
+    const root = join(home, 'skills')
+    await writeSkill(root, '短技能', { description: '短技能说明', body: '短正文' })
+    await writeSkill(root, '长技能', { description: '长技能说明', body: '长'.repeat(9000) })
+    const services = {
+      agents: { create: async () => ({ agent: fakeAgent('```json\n{"action":"nothing"}\n```'), dispose: async () => {} }) },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+    }
+    const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only', suspectsTopN: 3 }, services)
+    // 转写同时提到两个技能 → 两个都进 suspect，其中长技能被截断注入
+    const session = { id: 'sess-partial', header: { cwd: home }, deriveMessages: () => [{ role: 'user', content: '短技能 和 长技能 都看看' }] }
+    t.fire(session, completedTurn)
+    await new Promise((r) => setTimeout(r, 120))
+    const ledger = (await readFile(join(home, 'hermes-loop', 'activity.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l))
+    const inputs = ledger.find((e) => e.event === 'review-inputs')
+    assert.deepEqual(inputs.suspects.sort(), ['短技能', '长技能'].sort(), '两个都该进 suspect')
+    const partial = ledger.find((e) => e.event === 'review-inputs-partial')
+    assert.ok(partial !== undefined, '截断注入应留一条审计')
+    assert.deepEqual(partial.partial, ['长技能'], '只记截断的那个，不能把未截断的也算进去')
+  })
+})
+
+test('总开关：插件 enabled=false 时，整理与巡检的手动入口都返回 plugin-disabled', async () => {
+  await withHome(async (home) => {
+    await writeSkill(join(home, 'skills'), '甲技能', { description: '甲', body: '甲正文' })
+    const services = {
+      agents: { create: async () => ({ agent: fakeAgent('{"action":"nothing"}'), dispose: async () => {} }) },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+    }
+    const t = setupPlugin({ enabled: false, curatorMergeEnabled: true }, services)
+    await new Promise((r) => setTimeout(r, 30))
+    const mergeRes = fakeRes()
+    await t.routes[0].handler(postReq('/hermes-loop/api/curator/merge/run'), mergeRes)
+    assert.equal(JSON.parse(mergeRes.body).report.skipped, 'plugin-disabled')
+    const curatorRes = fakeRes()
+    await t.routes[0].handler(postReq('/hermes-loop/api/curator/run'), curatorRes)
+    assert.equal(JSON.parse(curatorRes.body).report.skipped, 'plugin-disabled')
+  })
+})

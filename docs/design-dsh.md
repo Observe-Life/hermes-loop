@@ -304,7 +304,7 @@ curatorIntervalHours: 24  # 自动巡检的最小间隔；手动按钮不受限
 
 ### 10.7 明确不做
 
-- **LLM 伞形合并**（MERGE INTO UMBRELLA / DEMOTE TO references）：原版默认关闭；等纯代码退休跑稳、纳管集出现真实碎片后再评估；
+- ~~**LLM 伞形合并**（MERGE INTO UMBRELLA / DEMOTE TO references）：原版默认关闭；等纯代码退休跑稳、纳管集出现真实碎片后再评估~~ → **v0.7 已实现"并进已有伞形"这一种动作**，见 §14；
 - **tar.gz 全量快照**：原版做快照是因为它有 LLM pass 可以大面积重写文件；我们的归档动作完全可逆（翻键 + 面板恢复），无破坏性，不需要回滚介质；
 - **pinned/豁免清单**：纳管集本身就只有自写技能，范围已最小化。
 
@@ -432,3 +432,65 @@ review prompt 增补（恢复 Hermes memory review 原题，research §5）：�
 - **不做自动迁移**：v0.5 全局库里的存量项目事实原地保留为全局层，用户可手动把行挪进对应工作区文件；
 - **工作区库永不被 Curator 纳管**：Curator 只管 skill（disable-model-invocation 那套），记忆库无归档概念；
 - **会话内 cwd 变更**：冻结在会话首，与 §12.2 语义一致，不跟踪。
+
+## 14. 技能整理通道（v0.7，2026-11-27）
+
+> 起因：用户发现技能库"一两天就多出十几个"，而插件只会增不会整。核查结论是三条叠加——复盘 agent 看不到自己建的技能（`ctx.skills.snapshot()` 在插件 ctx 里没有作用域，只读得到全局层的 6 个内置技能，42 次复盘 `catalogSize` 恒为 6）、新建不做相似度查重、prompt 明确鼓励"多数对话至少值得一次小更新"。本版把"看得见"和"会合并"一起补上。
+
+### 14.1 目录可见性（先决条件）
+
+复盘与整理都改为**扫盘取目录**（`scanSkillLibrary(globalSkillsDir())`）：writer 本来就只认全局库，扫盘与 writer 的视野严格一致，也绕开了作用域读法的坑。目录里带 `disable-model-invocation: true` 的技能不进清单（已被隐藏的不该再被选）。
+
+### 14.2 只读技能打开器 + 读后写守卫
+
+> R1/R2 评审修正：**读了多半个技能不算读到全文**。这条不变量一共四个入口，全部对齐：① 复盘 suspect 注入（>8K 只送前 8K，且**不登记已读**，块头标 `read: partial`——patch 它必须先 `skill_open`）；② 整理轮送达（送达上限与可整理池上限同取 12K，池里因此不存在"送不完整"的技能；超过 12K 的不进池，通常它已经够大了）；③ 打开器（>64K 截断时返回 `read: partial` 且不登记）；④ 写盘 CAS（`baseHash` 来自全文，前两处允许不完整时进不了写）。
+
+给复盘/整理 agent 注册一个自作用域的只读工具 `skill_open`（`restrict({allow: []})` 只挡全局工具，自作用域注册不受影响）：按名字返回 `baseHash` + 全文，并把名字记进本轮 `readSet`。
+
+- 复盘结论是 `patch` 时，目标技能必须在本轮 `readSet`（打开过）或注入的 suspect 集合里，否则**拒绝写入**（对齐 Hermes 的 read-before-write，把守卫从工具搬到插件代码）；
+- 整理结论里的伞形与被吸收技能同样必须读过，且伞形的 `baseHash` 必须来自打开器返回值（applyMerge 再按 CAS 复核一次）。
+
+降级：宿主 `dsh-tools` 加载失败时打开器缺席，整理轮改为**把候选对成员全文随提示送达**（送达即已读），复盘轮退回"只注入 suspect 片段"的旧行为。
+
+### 14.3 整理轮（与巡检分开）
+
+`runMergePass` 只在两处触发：面板按钮/`POST /hermes-loop/api/curator/merge/run`（手动，不受间隔限制），以及每小时醒一次、按 `curatorMergeIntervalHours`（默认 168h）门控的自动跑。首次观察只播种 `lastRunAt`，与巡检同款纪律。
+
+一轮只开**一个**整理 agent（不是每簇一个）：给全库清单（名字+描述+可整理标记）与代码算出的候选对线索（`candidatePairs`：0.7×名字二元组 Jaccard + 0.3×描述覆盖率，默认下限 0.2 —— 只是线索，不是判据），让它自己用打开器读全文，输出 `{"action":"merge","plans":[…]}`。
+
+规矩抄 Hermes 的伞形合并 prompt，并针对本环境裁掉两项：**只允许"并进已有技能"**（v0.7 不做凭空新建伞形，也不做 references 降级——DSH 这边技能基本是单文件），以及**每次最多 `curatorMergeMaxClusters` 组**（原版的"少于 10 个归档说明你偷懒"在几十个技能的量级上是反的）。
+
+### 14.4 落盘与安全
+
+- 只动**纳管集**（本插件 `created` 的技能）且未被吸收；正文带子目录的技能跳过（多文件包不搬）；文件里已被 `disable-model-invocation` 隐藏的技能不进池（否则拿它当伞形，整组依旧隐藏）；
+- **伞形与吸收对象都必须来自当轮可整理池**（不是"名字在纳管集里"就算）：否则两条互相吸收的 plan 会把已被吸收者当伞形再写一次，整组都带 `disable` 键而全部消失（R1 评审 major）；
+- 正文上限与送达上限对齐 12K；超过的记录留在池外；
+- **伞形用过即退出当轮可用集**：一条 plan 把乙并进甲之后，后续 plan 不能再拿甲当吸收对象（丁的正文不会包含模型没读过的乙，合并等于让乙凭空消失）；
+- `applyMerge`：CAS 校验 → 原子写伞形（保留 `user-invocable` 等治理键）→ 被吸收者翻 `disable-model-invocation`（**不删除、不移动**）；
+- 登记 `curator.skills[name] = { state:'archived', absorbedInto, absorbedAt }`；`restore` 会同时清掉 `absorbedInto`，否则被吸收过的技能永远修不动；
+- **吸收对照表**：`create`/`patch` 落到已吸收的名字上一律拒绝并回显"已并入 X"，避免整理完又被复盘重建同名碎片；
+- **git 版本**：整理前、整理后各一次提交（`hermes-loop: 整理前快照` / `hermes-loop: 整理 X 并进 Y`），可用 `git revert` 整轮回退；提交范围锁死在本目录（`git add -A -- .` + 暂存区越界检查），技能目录落在别人的仓库里（例如 `$DSH_HOME` 被 dotfiles 版本管理）时**建嵌套仓库**而不是往那个仓库里提交；git 缺席或失败只记审计，不中断整理；
+- **部分失败要记账**：`applyMerge` 逐条容错并返回 `failed`（伞形写成功、成员隐藏失败），进 `applied`/`merge.recent`/总结行，面板能看到"部分失败"，不假装成功；
+- **记账随提交**：整理清单追加进技能目录内的 `.hermes-loop-merges.jsonl`（点文件、非 `.md`，不会被当技能扫到），跟上同一次提交，`git revert` 时记账一起回来；汇总副本另存 `usage.json` 的 `merge.recent` 供面板展示；
+- **整理期间不新起复盘**：`mergeRunning` 时到达的复盘进队列，整理结束统一放行，避免"复盘刚补写的片段随即被隐藏、正文只留在隐藏文件里"的丢更新窗口。
+
+### 14.5 配置（默认全关，开关在设置页）
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `curatorMergeEnabled` | false | **自动**整理总开关；手动按钮/接口不受它也不受间隔限制（用户要求"点了就执行"） |
+| `curatorMergeIntervalHours` | 168 | 自动整理的最小间隔 |
+| `curatorMergeMaxClusters` | 2 | 单轮最多几组 |
+| `curatorMergeMaxMembers` | 4 | 单组最多几个成员（含伞形） |
+| `curatorMergeMinScore` | 0.2 | 候选线索的相似度下限（不是合并判据） |
+| `curatorGit` | true | 整理前后是否各提交一次 |
+
+### 14.6 明确不做（v0.7 边界）
+
+- **插件总开关（`enabled`）关闭 = 全关**：整理与巡检都不跑，手动入口同样返回 `plugin-disabled`（两者都会改技能文件，关掉就不该动盘）；自动整理的独立开关是 `curatorMergeEnabled`。
+
+- **凭空新建伞形**：会造出又一个没人用的名字；要新增能力仍走复盘 create；
+- **多文件包搬迁**（references/templates/scripts）：本库几乎都是单文件，遇到带子目录的技能直接跳过；
+- **定时任务引用改写**（Hermes 的 cron 引用迁移）：DSH 没有"技能被定时任务引用"这回事，用吸收对照表替代；
+- **整理前的审批**：用户明确要求自动化，安全网改成 git 提交 + 上限 + 全套守卫，不做 plan-then-approve；
+- **整理通道不受 `mode`（auto/approval/log-only）约束**：模式管的是复盘写入；整理是用户显式开启或点按的独立动作（R1 评审指出口径不一致，此处明确）。

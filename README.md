@@ -3,7 +3,7 @@
 [![DSH plugin](https://img.shields.io/badge/dsh-plugin-green)](https://github.com/topics/dsh-plugin)
 [![npm version](https://img.shields.io/npm/v/@weibaohui/hermes-loop)](https://www.npmjs.com/package/@weibaohui/hermes-loop)
 
-> **Observe-Life fork（0.3.2-ob.1）**：本副本**永久关闭了记忆通道**（两份记忆文档的复盘写入、注入与面板数据全部停用）——记忆由 `dsh-hermes-memory` 插件独家管理；本插件只保留其核心职能：对话收尾自动复盘、经验沉淀为技能、技能治理（Curator/使用统计）。关闭是默认值级（`memoryEnabled` / `userProfileEnabled` 默认 false）：在设置里显式打开仍会生效（未做硬禁止）；本部署不改设置，记忆职责归 `dsh-hermes-memory`。
+> **Observe-Life fork（0.4.0-ob.1）**：本副本**永久关闭了记忆通道**（两份记忆文档的复盘写入、注入与面板数据全部停用）——记忆由 `dsh-hermes-memory` 插件独家管理；本插件只保留其核心职能：对话收尾自动复盘、经验沉淀为技能、技能治理（Curator/使用统计）。关闭是默认值级（`memoryEnabled` / `userProfileEnabled` 默认 false）：在设置里显式打开仍会生效（未做硬禁止）；本部署不改设置，记忆职责归 `dsh-hermes-memory`。
 
 **自动复盘插件**：对话收尾后自动复盘，把有价值的经验蒸馏成可复用的技能（skill），把值得长期记住的事实与偏好写入跨会话记忆。
 
@@ -17,6 +17,8 @@
 - **手动「立即复盘」**：面板一键触发，运行过程实时可见
 - **三种模式**：自动写入 / 写入前需审批 / 仅记录不写入，设置面板即时切换
 - **技能治理**：技能使用统计、僵尸技能识别；Curator 自动维护技能库（活跃 → 归档 → 可恢复，永不直接删除）
+- **技能整理**（v0.7，本 fork 新增）：把同类窄技能并进一个伞形技能——先读全文再判定、重写伞形、把被吸收者隐藏（文件保留、可恢复）；只动本插件自建的技能，手写/内置技能一律不碰；支持手动按钮与按间隔自动跑，整理前后各留一个 git 提交，可整轮回退
+- **看得见全部技能**：复盘目录改由扫盘得到（此前只读得到全局层的内置技能），并给复盘/整理 agent 一个只读的「技能打开器」；改任何技能前必须先读到它的全文（read-before-write）
 - **跨会话记忆**：复盘按需把环境/项目事实、约定教训写入 `~/.dsh/memory/MEMORY.md`，把用户画像与偏好写入 `USER.md`（对齐 Hermes 的记忆分层）；记忆全文以会话首冻结方式注入每个对话，写入或手改后下个会话生效。按需产出——多数复盘不产生记忆，不为写而写
 - **工作区记忆**（v0.6，参考 Claude Code 的 per-project 记忆）：复盘自动判断归属——只适用当前项目的事实（端口、路径、项目特有约定）写入 `~/.dsh/memory/workspaces/<工作区>/MEMORY.md`，跨项目通用约定进全局库，用户画像恒全局；两层拼接注入，每层独立 2200 字符配额。无开关，常开
 
@@ -35,7 +37,8 @@ dsh plugin --profile web add @weibaohui/hermes-loop -w
 3. 触发阈值、冷却时间、纠正词表均可在面板调整
 4. 复盘产出的技能进入技能库后，模型通过 `skill` 工具直接使用；使用统计与归档管理也在面板里
 5. 沉淀记录、使用统计与 Curator 表里的技能名后都有「查看」按钮，弹窗直接看 SKILL.md 内容（Markdown 渲染；项目级技能也能看）
-6. 记忆条目在面板查看用量与内容；增删改直接编辑 `~/.dsh/memory/MEMORY.md` / `USER.md`（全局层）或 `~/.dsh/memory/workspaces/<工作区>/MEMORY.md`（工作区层），一行一条、`§ ` 开头，下个会话生效
+6. 技能整理：面板「技能整理」卡有「立即整理」按钮与最近记录；自动整理在设置里打开（默认关，间隔默认 7 天）。整理只作用于本插件自建的技能，被吸收的技能在技能库里隐藏、文件保留，点「恢复」即可撤销；整轮可回退到整理前的 git 提交
+7. 记忆条目在面板查看用量与内容；增删改直接编辑 `~/.dsh/memory/MEMORY.md` / `USER.md`（全局层）或 `~/.dsh/memory/workspaces/<工作区>/MEMORY.md`（工作区层），一行一条、`§ ` 开头，下个会话生效
 
 ## 联系我 :飞书群
 

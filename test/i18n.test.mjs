@@ -169,8 +169,19 @@ test('the default language is upstream 0.1.16, verified by running upstream', or
   assert.equal(scopeLineOf(zhNow).length, 1, 'exactly one scope example line may exist in the zh prompt')
   assert.equal(bulletLineOf(zhNow).length, 1, 'exactly one two-layer bullet may exist in the zh prompt')
   assert.equal(fenceLineOf(zhNow).length, 1, 'exactly one body-fence warning may exist in the zh prompt')
+  // v0.7（Observe-Life fork）再加一节「改前必读」：read-before-write 守卫在模型侧的
+  // 声明。整节（标题 + 唯一一行正文 + 其前面的空行）一起剥离，其余字符仍须与上游逐字相同。
+  const readHeadingAt = zhNow.findIndex((l) => l === '## 改前必读')
+  assert.notEqual(readHeadingAt, -1, 'the zh prompt must carry the read-before-write section')
+  assert.ok((zhNow[readHeadingAt + 1] || '').startsWith('改任何既有 skill 之前'), 'the section must state the rule in one line')
+  const stripReadSection = (lines) => {
+    const i = lines.findIndex((l) => l === '## 改前必读')
+    if (i === -1) return lines
+    const start = i > 0 && lines[i - 1] === '' ? i - 1 : i
+    return [...lines.slice(0, start), ...lines.slice(i + 2)]
+  }
   const stripScopeLines = (text) =>
-    text.split('\n').filter((l) => !scopeLineOf([l]).length && !bulletLineOf([l]).length && !fenceLineOf([l]).length).join('\n')
+    stripReadSection(text.split('\n')).filter((l) => !scopeLineOf([l]).length && !bulletLineOf([l]).length && !fenceLineOf([l]).length).join('\n')
   for (const eff of [
     { memoryEnabled: true, userProfileEnabled: true },
     { memoryEnabled: true, userProfileEnabled: false },
@@ -403,12 +414,13 @@ test('the review prompt switches wholesale and keeps its contract', () => {
   const enSections = I.REVIEW_PROMPT_TEXT.en(true).filter((l) => l.startsWith('## '))
   assert.deepEqual(
     zhSections.map((l) => l.slice(3).replace(/（[^）]*）/g, '')),
-    ['主动倾向', '正向信号', '负面清单', '优先序', '命名纪律', '记忆', '分工', '输出协议'],
+    // v0.7 本 fork 新增「改前必读」一节（read-before-write 的模型侧声明）
+    ['主动倾向', '正向信号', '负面清单', '优先序', '改前必读', '命名纪律', '记忆', '分工', '输出协议'],
     'the zh review protocol lost or reordered a section',
   )
   assert.deepEqual(
     enSections.map((l) => l.slice(3).replace(/\s*\([^)]*\)/g, '')),
-    ['Lean toward acting', 'Positive signals', 'Negative list', 'Priority order', 'Naming discipline', 'Memory', 'Division of labour', 'Output protocol'],
+    ['Lean toward acting', 'Positive signals', 'Negative list', 'Priority order', 'Read before write', 'Naming discipline', 'Memory', 'Division of labour', 'Output protocol'],
     'the en review protocol lost or reordered a section',
   )
   // Every dictionary the call sites index must carry both languages.
@@ -451,6 +463,9 @@ test('the review prompt switches wholesale and keeps its contract', () => {
     reasoning: '(reasoning)',
     transcriptTruncated: '…(earlier messages dropped; tail kept)',
     emptyCatalog: '(no skills available)',
+    // v0.7：suspect 注入块头部的"读到什么程度"标记（截断注入不算全文，见 §14.2）
+    fullRead: 'read: full',
+    partialRead: 'read: partial (truncated injection — NOT a full read; call skill_open before changing it)',
     truncated: '\n… (truncated)',
   }, 'the English review input copy changed')
   // The directives are pinned verbatim, for the same reason as every other
@@ -504,6 +519,10 @@ test('the review prompt switches wholesale and keeps its contract', () => {
     '2. PATCH an existing class-level umbrella skill (see the catalog below);',
     '3. Only when neither covers it, CREATE a new skill.',
     '',
+    // v0.7（Observe-Life fork）新增：read-before-write 守卫在模型侧的声明
+    '## Read before write',
+    'Before patching an existing skill, open it with skill_open; a patch whose target was never read in this review is refused. Use the baseHash that skill_open returned.',
+    '',
     '## Naming discipline',
     'Use kebab-case class-level names. No PR numbers, error strings, or one-off codenames (fix-X / debug-Y style).',
     "If the name only makes sense for today's task, it is wrong — go back to priority 1/2 and extend an existing skill instead.",
@@ -549,12 +568,13 @@ test('the review prompt switches wholesale and keeps its contract', () => {
     I.REVIEW_LANGUAGE_DIRECTIVE.en,
   ], 'the English review prompt changed')
   const enOff = I.REVIEW_PROMPT_TEXT.en(false)
-  // 45 + the issue #6 body-fence warning line, which ships regardless of memoryOn.
-  assert.equal(enOff.length, 46, 'the English memory-off prompt must drop exactly the two memory blocks')
+  // 45 + the issue #6 body-fence warning line (ships regardless of memoryOn)
+  // + v0.7 的「Read before write」三行（空行、标题、正文，同样与记忆开关无关）。
+  assert.equal(enOff.length, 49, 'the English memory-off prompt must drop exactly the two memory blocks')
   assert.ok(!enOff.some((l) => l.startsWith('## Memory')), 'no memory guidance section when memory is off')
   assert.ok(!enOff.some((l) => l.includes('"memory":')), 'no memory conclusion schema when memory is off')
   assert.deepEqual(
-    enOff.slice(27, 30),
+    enOff.slice(30, 33),
     ['## Division of labour', 'Processes, steps, pitfalls → skill. User profile/preference information is not distilled this round.', ''],
     'the English memory-off division-of-labour line must say memory is not distilled',
   )

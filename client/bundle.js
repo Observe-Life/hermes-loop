@@ -84,6 +84,32 @@ window.__ModuleLoader__.load({
         'curator.lastUsed': '最后使用',
         'curator.stateHelp': '状态说明——活跃：技能正常注入对话目录；待退休：超过 stale 天数未被调用（仅标记，仍可被模型使用）；已归档：超过归档天数未用，已从模型目录隐藏（文件保留，可随时恢复）。巡检每天自动跑一次，也可点上方按钮立即执行。',
         'curator.skill': '技能',
+        merge: '技能整理（合并同类）',
+        'merge.run': '立即整理',
+        'merge.running': '整理中…',
+        'merge.lastRun': '上次整理',
+        'merge.never': '从未整理',
+        'merge.disabled': '自动整理未开启（可在设置里打开，或点右侧按钮手动整理）',
+        'merge.summary': '{n} 次运行',
+        'merge.help': '整理会把本插件自建的同类技能并进一个伞形技能：先读全文、再判定、然后重写伞形，最后把被吸收者隐藏（文件保留，可恢复）。只动本插件自建的技能，手写与内置技能一律不碰；每次整理前后各留一个 git 提交，可整轮回退。',
+        'merge.record': '整理记录',
+        'merge.umbrella': '伞形技能',
+        'merge.absorbed': '并入',
+        'merge.reason': '理由',
+        'merge.absorbedTitle': '已并入的技能',
+        'merge.empty': '还没有整理记录 —— 点「立即整理」手动跑一次',
+        'merge.none': '本轮没有合并',
+        'merge.merged': '本轮合并 {n} 组',
+        'merge.skipped': '跳过：{reason}',
+        'merge.reason.disabled': '巡检已关闭',
+        'merge.reason.plugin-disabled': '插件总开关已关闭',
+        'merge.reason.merge-disabled': '自动整理未开启',
+        'merge.reason.busy': '上一次整理还在跑',
+        'merge.reason.interval': '还没到间隔时间',
+        'merge.reason.review-in-flight': '正在复盘，稍后再试',
+        'merge.reason.seeded': '首次观察已播种，下一个间隔后开始',
+        'merge.reason.no-candidates': '没有同类技能',
+        'merge.error': '网络错误',
         'signal.title': '信号加速',
         'signal.on': '开',
         'signal.off': '关',
@@ -175,6 +201,32 @@ window.__ModuleLoader__.load({
         'curator.lastUsed': 'last used',
         'curator.stateHelp': 'Status legend — active: injected into conversation catalogs; stale: unused beyond the stale threshold (marker only, still model-usable); archived: unused beyond the archive threshold, hidden from the model catalog (file kept, restorable anytime). Inspection runs daily, or on demand via the button above.',
         'curator.skill': 'Skill',
+        merge: 'Consolidation (merge siblings)',
+        'merge.run': 'Consolidate now',
+        'merge.running': 'consolidating…',
+        'merge.lastRun': 'Last consolidation',
+        'merge.never': 'never ran',
+        'merge.disabled': 'Automatic consolidation is off (enable it in settings, or run it manually with the button)',
+        'merge.summary': '{n} runs',
+        'merge.help': 'Consolidation merges same-class skills this plugin created into one umbrella: read the full texts, decide, rewrite the umbrella, then hide the absorbed skills (files kept, restorable). Only plugin-created skills are touched — hand-written and bundled skills never are; each pass commits git before and after, so a pass can be reverted wholesale.',
+        'merge.record': 'Consolidation record',
+        'merge.umbrella': 'Umbrella',
+        'merge.absorbed': 'Absorbed',
+        'merge.reason': 'Reason',
+        'merge.absorbedTitle': 'Absorbed skills',
+        'merge.empty': 'No consolidation yet — press "Consolidate now" to run one',
+        'merge.none': 'nothing merged this pass',
+        'merge.merged': '{n} group(s) merged this pass',
+        'merge.skipped': 'skipped: {reason}',
+        'merge.reason.disabled': 'inspection is off',
+        'merge.reason.plugin-disabled': 'the plugin itself is disabled',
+        'merge.reason.merge-disabled': 'automatic consolidation is off',
+        'merge.reason.busy': 'a consolidation is already running',
+        'merge.reason.interval': 'interval not reached yet',
+        'merge.reason.review-in-flight': 'a review is running, try later',
+        'merge.reason.seeded': 'first observation seeded; starts after one interval',
+        'merge.reason.no-candidates': 'no same-class skills',
+        'merge.error': 'network error',
         'signal.title': 'Signal trigger',
         'signal.on': 'on',
         'signal.off': 'off',
@@ -418,10 +470,29 @@ window.__ModuleLoader__.load({
             .then(function (r) { return r.json() })
             .then(function (d) {
               var rep = d && d.report || {}
-              flashCurator(rep.skipped ? 'skipped: ' + rep.skipped : (rep.summary || t('curator.run')))
+              flashCurator(rep.skipped
+                ? t('merge.skipped', { reason: t('merge.reason.' + rep.skipped) === 'merge.reason.' + rep.skipped ? rep.skipped : t('merge.reason.' + rep.skipped) })
+                : (rep.summary || t('curator.run')))
               setNonce(function (n) { return n + 1 })
             })
             .catch(function () {})
+        }
+        var _mrg = React.useState(null)
+        var mergeFlash = _mrg[0]
+        var setMergeFlash = _mrg[1]
+        var flashMerge = function (text) { setMergeFlash(text); setTimeout(function () { setMergeFlash(null) }, 3500) }
+        var mergeRun = function () {
+          fetch('/hermes-loop/api/curator/merge/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+            .then(function (r) { return r.json() })
+            .then(function (d) {
+              var rep = d && d.report || {}
+              var mergedCount = (rep.applied || []).filter(function (a) { return a.result === 'merged' }).length
+              if (rep.skipped) flashMerge(t('merge.skipped', { reason: t('merge.reason.' + rep.skipped) === 'merge.reason.' + rep.skipped ? rep.skipped : t('merge.reason.' + rep.skipped) }))
+              else if (mergedCount > 0) flashMerge(t('merge.merged', { n: mergedCount }))
+              else flashMerge(t('merge.none'))
+              setNonce(function (n) { return n + 1 })
+            })
+            .catch(function () { flashMerge(t('merge.error')) })
         }
         var restoreSkill = function (name) {
           fetch('/hermes-loop/api/curator/restore', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: name }) })
@@ -653,6 +724,62 @@ window.__ModuleLoader__.load({
                             : null))
                     }))))
                 : h('div', { className: 'hl-mut' }, t('curator.empty')))
+          })(),
+
+          // 技能整理（v0.7）：合并同类 + 最近整理记录（只读展示，自动执行不审批）
+          (function () {
+            var m = data.merge || {}
+            var recent = m.recent || []
+            var absorbedRows = m.absorbed || []
+            return h('div', { className: 'hl-card' },
+              h('h3', null, t('merge')),
+              h('div', { className: 'hl-row' },
+                h('span', { className: 'hl-mut' },
+                  t('merge.lastRun') + ': ' + (m.lastRunAt ? fmtDate(m.lastRunAt) : t('merge.never'))),
+                h('span', { className: 'hl-mut' },
+                  m.enabled
+                    ? t('merge.summary', { n: m.runCount || 0 }) + (m.lastSummary ? ' · ' + m.lastSummary : '')
+                    : t('merge.disabled')),
+                h('span', { className: 'hl-help', 'data-tip': t('merge.help') }, '?'),
+                h('span', { style: { flex: 1 } }),
+                h('button', { className: 'hl-chip', disabled: m.running ? true : null, onClick: function () { mergeRun() } },
+                  m.running ? t('merge.running') : t('merge.run')),
+                mergeFlash ? h('span', { className: 'hl-mut' }, mergeFlash) : null),
+              absorbedRows.length > 0
+                ? h('div', { className: 'hl-row hl-mut' },
+                  t('merge.absorbedTitle') + '：' + absorbedRows.slice(0, 8).map(function (r) { return r.skill + ' → ' + r.into }).join('，')
+                  + (absorbedRows.length > 8 ? ' …' : ''))
+                : null,
+              recent.length > 0
+                ? h('div', { className: 'hl-row hl-mut' }, t('merge.record'))
+                : null,
+              recent.length > 0
+                ? h('div', { className: 'hl-scroll' },
+                  h('table', { className: 'hl-table' },
+                    h('thead', null, h('tr', null,
+                      h('th', null, t('merge.lastRun')),
+                      h('th', null, t('merge.umbrella')),
+                      h('th', null, t('merge.absorbed')),
+                      h('th', null, t('merge.reason')))),
+                    h('tbody', null, recent.map(function (row, i) {
+                      var merged = (row.applied || []).filter(function (a) { return a.result === 'merged' })
+                      var refused = (row.applied || []).filter(function (a) { return a.result !== 'merged' })
+                      return h('tr', { key: i },
+                        h('td', { className: 'hl-mut' }, fmtDate(row.at)),
+                        h('td', null, merged.length > 0
+                          ? merged.map(function (a) { return a.umbrella }).join('，')
+                          : h('span', { className: 'hl-mut' },
+                            row.skipped
+                              ? t('merge.skipped', { reason: t('merge.reason.' + row.skipped) === 'merge.reason.' + row.skipped ? row.skipped : t('merge.reason.' + row.skipped) })
+                              : t('merge.none'))),
+                        h('td', null, merged.length > 0
+                          ? merged.map(function (a) { return (a.absorbed || []).join('、') }).join('；')
+                          : (refused.length > 0 ? refused.map(function (a) { return a.reason || a.result }).join('，') : '—')),
+                        h('td', { className: 'hl-mut' }, merged.length > 0
+                          ? merged.map(function (a) { return a.reason || '' }).filter(Boolean).join('；')
+                          : (row.gitAfter ? row.gitAfter : '—')))
+                    }))))
+                : h('div', { className: 'hl-mut' }, t('merge.empty')))
           })(),
 
           // 记忆（跨会话）：双库用量条 + 条目数 + 只读条目列表（§12.5；
