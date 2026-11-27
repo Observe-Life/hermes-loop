@@ -834,11 +834,40 @@ function parseMergeConclusion(text, { maxPlans = 2, maxMembers = 4 } = {}) {
   return { action: 'merge', plans, rationale }
 }
 
+/** 被吸收技能的归档目录：点开头，DSH 技能扫描与我们的扫盘都会跳过。 */
+function archiveOf(globalDir, name) {
+  return join(globalDir, '.archive', name)
+}
+
+/** 该名字在技能根目录里的 Skill 文件路径（不判断存在性）。 */
+const liveSkillFile = (globalDir, name) => join(globalDir, name, 'SKILL.md')
+
 /**
- * 执行合并：先按 CAS 校验伞形没被别人动过，再原子写伞形正文，最后把被吸收者翻成
- * "模型不可见"。绝不删除任何文件——归档只是加一个 frontmatter 键，面板/CLI 可撤销。
+ * 归档副本的定位：记录里存了 archivePath 就用它（归档冲突时本次那份在带时间戳的
+ * 目录里，默认的 `.archive/<名字>` 反而是更早的旧副本），否则退回默认路径。
+ */
+function archivedDirOf(globalDir, name, rec) {
+  const rel = rec !== undefined && typeof rec.archivePath === 'string' ? rec.archivePath : ''
+  if (rel.split(/[\\/]/)[0] === '.archive') {
+    const candidate = join(globalDir, rel)
+    if (candidate.startsWith(join(globalDir, '.archive') + require('node:path').sep) && fs.existsSync(join(candidate, 'SKILL.md'))) {
+      return candidate
+    }
+  }
+  return archiveOf(globalDir, name)
+}
+
+/**
+ * 执行合并：先按 CAS 校验伞形没被别人动过，再原子写伞形正文，最后把被吸收者先
+ * 搬家到 `.archive/<名字>`、再在归档副本里写"模型不可见"标记。
+ *
+ * v0.8.1（评审整改）：**任何情况下都不覆盖已有归档**。
+ *  - 归档目录已存在（说明之前归档过同名技能）→ 本次不删它，改用带时间戳的冲突目录，
+ *    两份都留；
+ *  - 搬家成功但写标记失败 → 把目录搬回原位并把该名字记进 failed，不留半隐藏状态。
  * 状态登记（curator 状态、吸收对照表）由调用方负责，本函数只碰文件。
  */
+
 async function applyMerge(conclusion, { globalDir, now = new Date().toISOString() } = {}) {
   const targetFile = join(globalDir, conclusion.umbrella, 'SKILL.md')
   let current
@@ -851,18 +880,37 @@ async function applyMerge(conclusion, { globalDir, now = new Date().toISOString(
   const content = mergeFrontmatter(current, conclusion.umbrella, conclusion.description, conclusion.body)
   await atomicWrite(targetFile, content)
   const absorbed = []
+  const archived = []
   const missing = []
   const failed = []
   for (const name of conclusion.absorb) {
-    const file = join(globalDir, name, 'SKILL.md')
+    const live = join(globalDir, name)
     let raw
-    try { raw = await fsP.readFile(file, 'utf8') } catch { missing.push(name); continue }
+    try { raw = await fsP.readFile(liveSkillFile(globalDir, name), 'utf8') } catch { missing.push(name); continue }
+    let dest = archiveOf(globalDir, name)
+    let moved = false
     try {
-      await atomicWrite(file, setModelInvocation(raw, false))
+      await fsP.mkdir(join(globalDir, '.archive'), { recursive: true })
+      // 已有同名归档：绝不覆盖（那是别人/历史的副本），改用带时间戳的冲突目录
+      try {
+        await fsP.stat(dest)
+        dest = `${dest}-${now.replace(/[:.]/g, '-')}`
+      } catch { /* 没有旧归档，正常 */ }
+      await fsP.rename(live, dest)
+      moved = true
+      // 标记写在归档副本里：写失败就把目录搬回去，绝不留"隐藏了但没人登记"的孤儿
+      const archivedFile = join(dest, 'SKILL.md')
+      await atomicWrite(archivedFile, setModelInvocation(await fsP.readFile(archivedFile, 'utf8'), false))
       absorbed.push(name)
-    } catch { failed.push(name) }
+      archived.push({ name, path: dest.slice(globalDir.length + 1) })
+    } catch (e) {
+      if (moved) { try { await fsP.rename(dest, live) } catch { /* 搬不回去只能留档，下面照实报 */ } }
+      failed.push(name)
+      void raw
+      void e
+    }
   }
-  return { result: 'merged', umbrella: conclusion.umbrella, path: targetFile, absorbed, missing, failed, at: now }
+  return { result: 'merged', umbrella: conclusion.umbrella, path: targetFile, absorbed, archived, missing, failed, at: now }
 }
 
 // ── 技能库 git 版本（v0.7）：每次整理都留一个可回退的提交 ────────────────
@@ -1882,6 +1930,8 @@ module.exports = {
         existing.createdAt = new Date().toISOString()
         delete existing.absorbedInto
         delete existing.absorbedAt
+        delete existing.archivePath
+        delete existing.absorbedDescription
         scheduleUsageFlush()
         trace('curator-rebuild', { skill: name })
         return
@@ -1965,20 +2015,127 @@ module.exports = {
       if (rec === undefined) return { status: 404, message: `'${name}' is not managed by hermes-loop` }
       if (rec.state !== 'archived') return { status: 400, message: `'${name}' is not archived (state=${rec.state})` }
       let note
+      const root = globalSkillsDir()
+      const live = join(root, name)
+      const archived = archivedDirOf(root, name, rec)
+      let archivedExists = false
+      try { await fsP.stat(join(archived, 'SKILL.md')); archivedExists = true } catch { /* 不在归档里 */ }
+      if (archivedExists) {
+        // 根目录已经有一个同名技能（用户在插件之外重建、或从备份/git 恢复）：绝不能删它。
+        // 冲突时保持两边都原样，让用户先处理，再点恢复。
+        let liveExists = false
+        try { await fsP.stat(join(live, 'SKILL.md')); liveExists = true } catch { /* 无同名 */ }
+        if (liveExists) {
+          return { status: 409, message: `'${name}' 已在技能目录里存在（可能是你手动重建的）；为避免覆盖，本次没有恢复。请先移走现有目录再试` }
+        }
+        try {
+          await fsP.rename(archived, live)
+        } catch (e) {
+          return { status: 500, message: `把归档搬回失败：${String((e && e.message) || e)}` }
+        }
+        note = 'restored from .archive'
+      }
       try {
-        const file = join(globalSkillsDir(), name, 'SKILL.md')
+        const file = join(live, 'SKILL.md')
         await atomicWrite(file, setModelInvocation(await fsP.readFile(file, 'utf8'), true))
-      } catch { note = 'file missing; record restored only' }
+      } catch { note = note === undefined ? 'file missing; record restored only' : note }
       rec.state = 'active'
       rec.lastRestoredAt = new Date().toISOString()
       // 撤销吸收（v0.7）：恢复即声明"这个技能重新独立"，否则写入守卫会一直按
       // "已并入 X"拒绝它的修改，整理过的东西就再也修不动了
       delete rec.absorbedInto
       delete rec.absorbedAt
+      delete rec.archivePath
+      delete rec.absorbedDescription
       try { await flushUsage() } catch {}
       refreshInvocable() // 恢复会移除治理键——后台刷 modelInvocable 缓存，状态列尽快对上
       trace('curator-restore', { skill: name, note })
       return { ok: true, note }
+    }
+
+    /**
+     * 存量对账（v0.8）：v0.7 的被吸收者只加了"不可见"标记、文件仍在技能根目录，
+     * 用户看技能列表时依然是"合并了却都还在"。这里把这类目录统一搬进 .archive，
+     * 并把描述补进记录（文件搬走后墓碑只能靠记录渲染）。
+     */
+    const reconcileAbsorbed = async () => {
+      // 总开关关闭时一律不动盘（与整理/巡检同口径）
+      if (effective().enabled === false) return
+      await usageLoaded
+      const root = globalSkillsDir()
+      let moved = 0
+      let released = 0
+      let patched = 0
+      const conflicts = []
+      for (const [name, rec] of curatorSkills.entries()) {
+        if (typeof rec.absorbedInto !== 'string' || rec.absorbedInto === '') continue
+        const live = join(root, name)
+        const archived = archiveOf(root, name)
+        let raw
+        let hasLive = false
+        try { raw = await fsP.readFile(join(live, 'SKILL.md'), 'utf8'); hasLive = true } catch { /* 根目录没有 */ }
+        if (hasLive) {
+          // 只搬"确实是我们隐藏过的遗留目录"：没有隐藏标记说明这台目录是后来重建的，
+          // 不能替用户决定（评审整改：对账绝不覆盖用户在插件之外重建的同名技能）。
+          if (!DISABLE_INVOCATION_RE.test(raw)) {
+            // 文件可见 = 用户在插件之外重建/回退过它：释放记录并复位状态，
+            // 否则面板会一直显示"已归档"，而巡检对 archived 没有自动出口。
+            rec.state = 'active'
+            rec.lastRestoredAt = new Date().toISOString()
+            delete rec.absorbedInto
+            delete rec.absorbedAt
+            delete rec.archivePath
+            delete rec.absorbedDescription
+            released += 1
+            trace('reconcile-absorbed-released', { name })
+            ctx.logger.warn && ctx.logger.warn(`hermes-loop: '${name}' 的文件已可见（可能被重建/回退），已释放吸收记录并复位为 active`)
+            continue
+          }
+          let dest = archived
+          try { await fsP.stat(dest); conflicts.push(name); continue } catch { /* 无旧归档 */ }
+          let movedNow = false
+          try {
+            await fsP.mkdir(join(root, '.archive'), { recursive: true })
+            await fsP.rename(live, dest)
+            moved += 1
+            movedNow = true
+          } catch (e) {
+            trace('reconcile-absorbed-failed', { name, error: String((e && e.message) || e).slice(0, 160) })
+            ctx.logger.warn && ctx.logger.warn(`hermes-loop: 归档 '${name}' 失败，保持原状：${String((e && e.message) || e).slice(0, 120)}`)
+            continue
+          }
+        }
+        try {
+          const archivedRaw = raw === undefined ? await fsP.readFile(join(archived, 'SKILL.md'), 'utf8') : raw
+          // 只在缺失/失效时补默认路径：记录里的 archivePath 可能指向冲突归档
+          // （`.archive/<名字>-<时间戳>`），无条件覆盖会让冷启动后的恢复拿回旧副本。
+          const savedPath = typeof rec.archivePath === 'string' ? rec.archivePath : ''
+          const savedOk = savedPath.startsWith('.archive/')
+            && fs.existsSync(join(root, savedPath, 'SKILL.md'))
+          if (movedNow || !savedOk) {
+            if (!movedNow && savedPath !== '') {
+              ctx.logger.warn && ctx.logger.warn(`hermes-loop: '${name}' 记录的归档路径已失效（${savedPath}），改指向默认归档，可能因此恢复的是更早副本`)
+            }
+            rec.archivePath = join('.archive', name)
+            patched += 1
+          }
+          if (typeof rec.absorbedDescription !== 'string' || rec.absorbedDescription === '') {
+            rec.absorbedDescription = (descriptionOf(archivedRaw) || '').slice(0, 500)
+          }
+        } catch { /* 归档里也没有：只留记录 */ }
+      }
+      if (moved > 0 || released > 0 || patched > 0 || conflicts.length > 0) {
+        try { await flushUsage() } catch {}
+        if (released > 0) refreshInvocable()
+        if (moved > 0) {
+          trace('reconcile-absorbed', { moved })
+          ctx.logger.info && ctx.logger.info(`hermes-loop: 把 ${moved} 个已并入技能搬进 .archive（技能列表不再显示）`)
+        }
+        if (conflicts.length > 0) {
+          trace('reconcile-absorbed-conflict', { names: conflicts })
+          ctx.logger.warn && ctx.logger.warn(`hermes-loop: ${conflicts.length} 个已并入技能发现同名归档，保留现状未动：${conflicts.join('、')}`)
+        }
+      }
     }
 
     // 惰性触发主路径（§10.2）：状态加载完成后补一轮停机期间到期的转移；
@@ -2011,6 +2168,7 @@ module.exports = {
       } catch { /* 无 activity 文件：新装，无可回填 */ }
     }
     backfillManaged()
+      .then(() => reconcileAbsorbed().catch(() => {}))
       .then(() => runCuratorPass(false).catch(() => {}))
     ctx.effect(() => {
       // 每小时醒一次（巡检间隔由 eff.curatorIntervalHours 门控，不再是硬编码 12h）；
@@ -2252,6 +2410,11 @@ module.exports = {
                 rec.state = 'archived'
                 rec.absorbedInto = plan.umbrella
                 rec.absorbedAt = at
+                const moved = (outcome.archived || []).find((a) => a.name === name)
+                if (moved !== undefined) rec.archivePath = moved.path
+                // 文件搬走了，列表里的墓碑信息只能靠记录：描述在这里留存
+                const src = library.find((s2) => s2.name === name)
+                if (src !== undefined) rec.absorbedDescription = src.description.slice(0, eff.catalogDescriptionMax)
               }
               refreshInvocable() // 被吸收者被隐藏——后台刷一次可见性缓存，面板状态立刻对上
               applied.push({
@@ -2383,15 +2546,16 @@ module.exports = {
           .map((s) => ({ name: s.name, description: s.description.slice(0, eff.catalogDescriptionMax), dir: s.dir }))
         // 已并入的技能照样列在清单里（不让模型在盲区里重建同名碎片），但标注归属、
         // 且不参与 suspect 全文注入——它们只是墓碑，能改的永远是伞形。
-        const absorbedRows = library
-          .map((s) => ({ s, into: absorbedIntoOf(s.name) }))
-          .filter((row) => row.into !== undefined)
-          .map((row) => ({
-            name: row.s.name,
-            description: row.s.description.slice(0, eff.catalogDescriptionMax),
-            into: row.into,
-            hidden: row.s.modelInvocable === false,
+        // 墓碑从纳管记录构造：被吸收的技能已经搬进 .archive，扫盘扫不到它们。
+        const absorbedRows = [...curatorSkills.entries()]
+          .filter(([, rec]) => typeof rec.absorbedInto === 'string' && rec.absorbedInto !== '')
+          .map(([name, rec]) => ({
+            name,
+            description: String(rec.absorbedDescription || '').slice(0, eff.catalogDescriptionMax),
+            into: rec.absorbedInto,
+            hidden: !fs.existsSync(liveSkillFile(globalSkillsDir(), name)),
           }))
+          .sort((a, b) => a.name.localeCompare(b.name))
         const catalogLines = catalog.map((s) => `- ${s.name}: ${s.description}`)
         if (absorbedRows.length > 0) {
           catalogLines.push(...absorbedRows.map((row) => renderAbsorbedLine(REVIEW_INPUT_TEXT[lang].absorbedLine, row, REVIEW_INPUT_TEXT[lang].absorbedVisibleNote)))
@@ -2881,8 +3045,12 @@ module.exports = {
       }
       if (!KEbab_NAME_RE.test(name)) return undefined
       const dir = join(globalSkillsDir(), name)
-      const raw = await fsP.readFile(join(dir, 'SKILL.md'), 'utf8').catch(() => undefined)
-      return raw === undefined ? undefined : panelSkillPayload(name, dir, raw)
+      let raw = await fsP.readFile(join(dir, 'SKILL.md'), 'utf8').catch(() => undefined)
+      if (raw !== undefined) return panelSkillPayload(name, dir, raw)
+      // v0.8：已并入的技能搬进了 .archive，面板「查看」仍应能读到（优先记录里的实际路径）
+      const archivedDir = archivedDirOf(globalSkillsDir(), name, curatorSkills.get(name))
+      raw = await fsP.readFile(join(archivedDir, 'SKILL.md'), 'utf8').catch(() => undefined)
+      return raw === undefined ? undefined : panelSkillPayload(name, archivedDir, raw)
     }
     const sendJson = (res, status, payload) => {
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
