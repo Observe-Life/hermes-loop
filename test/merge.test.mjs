@@ -1185,3 +1185,20 @@ test('v0.8.3：归档冲突 + 冷启动后恢复，仍搬回本次并进去的�
     assert.match(await readFile(join(root, '.archive', '被并技能', 'SKILL.md'), 'utf8'), /历史旧副本/)
   })
 })
+
+
+test('安全约束：源码里不许出现"删除技能目录"的调用（只搬不删）', async () => {
+  const src = await readFile(new URL('../src/index.js', import.meta.url), 'utf8')
+  // 只允许删除 .archive 下的冲突副本；任何针对技能根目录/活目录的 rm 都视为越界
+  const forbidden = [
+    /rm\s*\(\s*join\(globalDir,\s*name\)/,
+    /rm\s*\(\s*live\b/,
+    /rm\s*\(\s*join\(root,\s*name\)/,
+    /\bunlink\s*\(/,
+  ]
+  for (const pattern of forbidden) {
+    assert.doesNotMatch(src, pattern, `源码出现删除技能目录的调用：${pattern}`)
+  }
+  // 搬走是唯一手段：确认归档确实用 rename
+  assert.match(src, /fsP\.rename\(live,\s*dest\)|fsP\.rename\(join\(globalDir,\s*name\)/, '归档必须通过 rename 搬走')
+})
